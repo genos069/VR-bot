@@ -40,6 +40,38 @@ def _parse_float_safe(name: str, default: float) -> float:
         return default
 
 
+_BOOL_TRUE = {"1", "true", "yes", "on"}
+_BOOL_FALSE = {"0", "false", "no", "off"}
+
+
+def _parse_bool_safe(name: str, default: bool) -> bool:
+    """Parse boolean for import-time initialization without raising."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    norm = raw.strip().lower()
+    if norm in _BOOL_TRUE:
+        return True
+    if norm in _BOOL_FALSE:
+        return False
+    return default
+
+
+def _validate_bool_env(name: str, default: bool, errors: list[str]) -> bool | None:
+    """Parse and validate a boolean environment variable."""
+    default_str = "true" if default else "false"
+    raw = _get_env_or_default(name, default_str)
+    norm = raw.lower()
+    if norm in _BOOL_TRUE:
+        return True
+    if norm in _BOOL_FALSE:
+        return False
+    errors.append(
+        f"[CONFIG ERROR] {name}={raw!r} must be a boolean (true/false) in .env."
+    )
+    return None
+
+
 def _parse_resource_tokens(raw: str) -> list[str]:
     """Split, strip, and lowercase comma-separated resource tokens."""
     return [part.strip().lower() for part in raw.split(",") if part.strip()]
@@ -124,6 +156,7 @@ def validate_config() -> None:
     """Validate .env configuration and exit cleanly on [CONFIG ERROR]."""
     global VRLAUNCHER_PATH, ACTION_DELAY_MIN, ACTION_DELAY_MAX, PRE_CLICK_DELAY
     global QUEUE_CHECK_MIN, QUEUE_CHECK_MAX, FULL_QUEUE_SLEEP
+    global HUMAN_MOUSE_ENABLED, MOUSE_SPEED_SCALE
     global RESOURCE_PRIORITY, MARCH_RESOURCE_ORDER
 
     errors: list[str] = []
@@ -153,6 +186,22 @@ def validate_config() -> None:
     queue_delays = _validate_float_range(
         "QUEUE_CHECK_MIN", "QUEUE_CHECK_MAX", "10.0", "15.0", errors, allow_zero=False
     )
+
+    human_mouse = _validate_bool_env("HUMAN_MOUSE_ENABLED", True, errors)
+    raw_speed = _get_env_or_default("MOUSE_SPEED_SCALE", "1.0")
+    speed_scale: float | None = None
+    try:
+        speed_scale = float(raw_speed)
+    except ValueError:
+        errors.append(
+            f"[CONFIG ERROR] MOUSE_SPEED_SCALE={raw_speed!r} is not a valid number in .env."
+        )
+    else:
+        if not (0.5 <= speed_scale <= 2.0):
+            errors.append(
+                f"[CONFIG ERROR] MOUSE_SPEED_SCALE={speed_scale} must be between "
+                "0.5 and 2.0 in .env."
+            )
 
     # 3. MARCH_RESOURCE_ORDER (order preserved, repeats allowed, max 4)
     march_entries = _validate_resource_env(
@@ -187,6 +236,7 @@ def validate_config() -> None:
         raise SystemExit(1)
 
     assert action_delays is not None and queue_delays is not None
+    assert human_mouse is not None and speed_scale is not None
     assert march_entries is not None and priority_entries is not None
     delay_min, delay_max = action_delays
     queue_min, queue_max = queue_delays
@@ -197,6 +247,8 @@ def validate_config() -> None:
     QUEUE_CHECK_MIN = queue_min
     QUEUE_CHECK_MAX = queue_max
     FULL_QUEUE_SLEEP = (queue_min, queue_max)
+    HUMAN_MOUSE_ENABLED = human_mouse
+    MOUSE_SPEED_SCALE = speed_scale
     MARCH_RESOURCE_ORDER = march_entries
     RESOURCE_PRIORITY = priority_entries
 
@@ -238,6 +290,8 @@ CENTER_ALERT_REGION: dict[str, int] = {
     "height": 150,
 }
 
+SPINNER_REGION: tuple[int, int, int, int] = (880, 460, 160, 160)
+
 # ---------------------------------------------------------------------------
 # Template Filenames (stored inside templates/)
 # ---------------------------------------------------------------------------
@@ -260,6 +314,7 @@ TEMPLATES: dict[str, str] = {
     "create": "btn_create.png",
     "march": "btn_march.png",
     "resume_search": "btn_resume_search.png",
+    "retry_button": "btn_retry.png",
 }
 
 # ---------------------------------------------------------------------------
@@ -300,9 +355,11 @@ TEMPLATE_THRESHOLDS: dict[str, float] = {
     "btn_launch_game.png": 0.80,
     "btn_ok.png": 0.85,
     "btn_close_ad.png": CLOSE_AD_CONFIDENCE,
+    "btn_level_plus.png": 0.86,
     "search_lvl_10.png": 0.85,
     "marches_full.png": 0.85,
     "msg_not_found.png": 0.80,
+    "btn_retry.png": 0.85,
 }
 
 # ---------------------------------------------------------------------------
@@ -324,10 +381,14 @@ CAMERA_PAN_DELAY: tuple[float, float] = (1.0, 1.2)
 
 ACTION_DELAY_MIN: float = _parse_float_safe("ACTION_DELAY_MIN", 0.15)
 ACTION_DELAY_MAX: float = _parse_float_safe("ACTION_DELAY_MAX", 0.35)
+SPINNER_CHECK_INTERVAL: float = 2.0
+SPINNER_MAX_WAIT: float = 30.0
 PRE_CLICK_DELAY: tuple[float, float] = (ACTION_DELAY_MIN, ACTION_DELAY_MAX)
 POST_CLICK_DELAY: tuple[float, float] = (0.6, 1.1)
 KEY_PRESS_DELAY: tuple[float, float] = (0.4, 0.8)
 MOUSE_MOVE_DURATION: tuple[float, float] = (0.08, 0.18)
+HUMAN_MOUSE_ENABLED: bool = _parse_bool_safe("HUMAN_MOUSE_ENABLED", True)
+MOUSE_SPEED_SCALE: float = _parse_float_safe("MOUSE_SPEED_SCALE", 1.0)
 CLICK_JITTER_PX: int = 3
 
 # ---------------------------------------------------------------------------

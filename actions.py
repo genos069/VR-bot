@@ -17,6 +17,7 @@ import keyboard
 import pydirectinput
 
 import config
+import trajectory
 import vision
 
 pydirectinput.FAILSAFE = True
@@ -59,8 +60,10 @@ def unregister_kill_switch() -> None:
 
 
 def reset_kill_switch() -> None:
-    """Clear ``stop_event`` so a new run can start."""
+    """Clear ``stop_event`` and retry counters so a new run can start."""
+    global _network_retry_count
     stop_event.clear()
+    _network_retry_count = 0
 
 
 def is_stopped() -> bool:
@@ -110,10 +113,41 @@ def jitter_coords(
     return clamped_x, clamped_y
 
 
+def human_move(target_x: int, target_y: int, target_width: int = 60) -> None:
+    """Move cursor smoothly to ``(target_x, target_y)`` along a human trajectory."""
+    vision.enable_dpi_awareness()
+    check_stop()
+    start_x, start_y = pydirectinput.position()
+    waypoints = trajectory.generate_human_trajectory(
+        trajectory.Point2D(start_x, start_y),
+        trajectory.Point2D(target_x, target_y),
+        target_width=float(target_width),
+    )
+    speed_scale = config.MOUSE_SPEED_SCALE
+    prev_pause = pydirectinput.PAUSE
+    pydirectinput.PAUSE = 0
+    try:
+        start_perf = time.perf_counter()
+        for point in waypoints:
+            check_stop()
+            target_perf = start_perf + (point.t * speed_scale)
+            while True:
+                check_stop()
+                remaining = target_perf - time.perf_counter()
+                if remaining <= 0:
+                    break
+                if remaining > 0.002:
+                    time.sleep(min(0.001, remaining - 0.001))
+            pydirectinput.moveTo(int(round(point.x)), int(round(point.y)))
+    finally:
+        pydirectinput.PAUSE = prev_pause
+
+
 def human_click(
     x: int,
     y: int,
     jitter: int = config.CLICK_JITTER_PX,
+    target_width: int = 60,
     *,
     pre_delay: float | tuple[float, float] | None = None,
     post_delay: float | tuple[float, float] = (0.15, 0.35),
@@ -124,10 +158,10 @@ def human_click(
     """Move to jittered coordinates with humanized delays and click via DirectInput."""
     vision.enable_dpi_awareness()
     check_stop()
+    wait_if_loading_spinner()
+    check_stop()
     target_x, target_y = jitter_coords(x, y, jitter=jitter)
 
-    move_duration = _resolve_duration(config.MOUSE_MOVE_DURATION)
-    pydirectinput.moveTo(target_x, target_y, duration=move_duration)
     wait_before = (
         (config.ACTION_DELAY_MIN, config.ACTION_DELAY_MAX)
         if pre_delay is None
@@ -135,14 +169,23 @@ def human_click(
     )
     interruptible_sleep(wait_before)
 
-    check_stop()
-    pydirectinput.click(
-        x=target_x,
-        y=target_y,
-        clicks=clicks,
-        interval=interval,
-        button=button,
-    )
+    if config.HUMAN_MOUSE_ENABLED:
+        human_move(target_x, target_y, target_width=target_width)
+    else:
+        move_duration = _resolve_duration(config.MOUSE_MOVE_DURATION)
+        pydirectinput.moveTo(target_x, target_y, duration=move_duration)
+
+    for idx in range(max(1, clicks)):
+        check_stop()
+        pydirectinput.mouseDown(x=target_x, y=target_y, button=button)
+        try:
+            interruptible_sleep((0.035, 0.085))
+        finally:
+            # Always release button even if F8 interrupts mid-click.
+            pydirectinput.mouseUp(x=target_x, y=target_y, button=button)
+        if idx < clicks - 1 and interval > 0:
+            interruptible_sleep(interval)
+
     interruptible_sleep(post_delay)
     return target_x, target_y
 
@@ -191,10 +234,16 @@ def click_template(
             threshold=threshold,
         )
         if match.found and match.center is not None:
+            tpl_width = (
+                match.bbox[2]
+                if match.bbox is not None
+                else int(vision.load_template(template_name).shape[1])
+            )
             human_click(
                 match.center[0],
                 match.center[1],
                 jitter=jitter,
+                target_width=tpl_width,
                 pre_delay=pre_delay,
                 post_delay=post_delay,
             )
@@ -214,6 +263,8 @@ def press_key(
     post_delay: float | tuple[float, float] = config.KEY_PRESS_DELAY,
 ) -> None:
     """Wait randomized action delay, then press and release ``key`` via DirectInput."""
+    check_stop()
+    wait_if_loading_spinner()
     check_stop()
     wait_before = (
         (config.ACTION_DELAY_MIN, config.ACTION_DELAY_MAX)
@@ -422,46 +473,163 @@ def is_main_hud_clear() -> bool:
     return _any_template_paths_visible(paths)
 
 
+_network_retry_count: int = 0
+_in_spinner_wait: bool = False
+
+
+def wait_if_loading_spinner(
+    check_interval: float = config.SPINNER_CHECK_INTERVAL,
+    max_wait: float = config.SPINNER_MAX_WAIT,
+) -> bool:
+    """Pause while the centered in-game loading spinner is active.
+
+    Returns False immediately if no spinner is detected, or True if the bot
+    waited for the spinner to clear (or handled timeout/network error).
+    """
+    global _in_spinner_wait
+
+    if _in_spinner_wait or not vision.is_loading_spinner_visible():
+        return False
+
+    _in_spinner_wait = True
+    try:
+        print(
+            f"[NETWORK] In-game loading spinner detected; pausing {check_interval:.1f}s...",
+            flush=True,
+        )
+        start = time.monotonic()
+        while vision.is_loading_spinner_visible() and not stop_event.is_set():
+            interruptible_sleep(check_interval)
+            if (time.monotonic() - start) >= max_wait:
+                handle_network_error(max_retries=3)
+                if vision.is_loading_spinner_visible() and not stop_event.is_set():
+                    print(
+                        f"[CONSOLE ERROR] In-game loading spinner timed out after "
+                        f"{max_wait:.0f}s. Halting bot.",
+                        flush=True,
+                    )
+                    stop_event.set()
+                return True
+
+        if not stop_event.is_set():
+            print("[NETWORK] Loading spinner cleared; resuming bot.", flush=True)
+        return True
+    finally:
+        _in_spinner_wait = False
+
+
+def _is_retry_button_visible() -> bool:
+    """Return True if the network disconnect Retry button template is matched."""
+    retry_tpl_name = _resolve_template_name("retry_button")
+    if not vision.resolve_template_path(retry_tpl_name).is_file():
+        return False
+    return vision.template_exists(retry_tpl_name)
+
+
+def handle_network_error(
+    max_retries: int = 3,
+    reconnect_timeout: float = 25.0,
+    poll_interval: float = 1.5,
+) -> bool:
+    """Handle network error popups by clicking ``btn_retry.png`` up to ``max_retries``.
+
+    Maintains ``_network_retry_count`` across calls until real in-game UI
+    (``world_map``, ``search_icon``, ``ok_button``, or ``btn_close_ad*.png``)
+    is confirmed or ``ENV_CHECK`` confirms the main HUD. Returns True on
+    reconnection, False if no popup is present or after halting on failure.
+    """
+    global _network_retry_count
+
+    if not _is_retry_button_visible():
+        return False
+
+    poll_step = max(0.05, poll_interval)
+    stuck_timeout = min(max(0.1, reconnect_timeout), 3.0)
+
+    while _network_retry_count < max_retries and not stop_event.is_set():
+        check_stop()
+        _network_retry_count += 1
+        print(
+            f"[NETWORK] Network error popup detected; clicking Retry "
+            f"(attempt {_network_retry_count}/{max_retries})...",
+            flush=True,
+        )
+        click_template("retry_button", retries=0, post_delay=0.0)
+
+        attempt_start = time.monotonic()
+        deadline = attempt_start + max(0.1, reconnect_timeout)
+        stuck_deadline = attempt_start + stuck_timeout
+        saw_retry_vanish = False
+
+        while not stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+
+            interruptible_sleep(min(poll_step, remaining))
+
+            retry_visible = _is_retry_button_visible()
+            if not retry_visible:
+                saw_retry_vanish = True
+                if is_in_game_ui_visible():
+                    print(
+                        f"[NETWORK] Reconnected successfully after "
+                        f"{_network_retry_count} attempt(s).",
+                        flush=True,
+                    )
+                    _network_retry_count = 0
+                    return True
+            elif saw_retry_vanish:
+                # Popup returned after closing; immediately advance to next retry.
+                break
+            elif time.monotonic() >= stuck_deadline:
+                # Popup stayed visible (e.g. hard offline or --dry-run); advance after 3s.
+                break
+
+    print(
+        f"[CONSOLE ERROR] Network connection failed after {max_retries} retry attempts. Halting bot.",
+        flush=True,
+    )
+    stop_event.set()
+    return False
+
+
 def wait_for_in_game_ui(
     timeout: float = config.GAME_LOAD_TIMEOUT,
-    poll_interval: float = 2.0,
-    fallback_dismiss_after: float = 30.0,
-    fallback_dismiss_interval: float = 10.0,
+    poll_interval: float = 1.5,
 ) -> bool:
-    """Poll every ``poll_interval`` seconds until in-game UI finishes loading.
+    """Poll every ``poll_interval`` seconds until ``world_map`` or ``search_icon`` loads.
 
-    If ``fallback_dismiss_after`` seconds elapse with no recognized UI, runs
-    ``dismiss_ads()`` once and retries every ``fallback_dismiss_interval``
-    seconds until timeout so unrecognized startup ads don't stall loading.
+    Checks ``retry_button`` first on each tick, then clicks any visible
+    ``ok_button`` or ``btn_close_ad*.png`` banners via
+    ``dismiss_ads(allow_escape=False)`` without sending ``Esc`` on the loading
+    screen.
     """
     start = time.monotonic()
     deadline = start + max(1.0, timeout)
-    next_dismiss_at = start + fallback_dismiss_after
     logged_waiting = False
 
     while True:
         check_stop()
-        if is_in_game_ui_visible():
+        if _is_retry_button_visible():
+            handle_network_error(max_retries=3)
+            check_stop()
+            continue
+
+        dismiss_ads(max_attempts=2, allow_escape=False)
+        check_stop()
+
+        if is_main_hud_clear():
             return True
 
         now = time.monotonic()
         if now >= deadline:
             return False
 
-        if now >= next_dismiss_at:
-            print(
-                "[STARTUP] No recognized UI after wait threshold; running dismiss_ads()...",
-                flush=True,
-            )
-            dismiss_ads()
-            next_dismiss_at = time.monotonic() + fallback_dismiss_interval
-            if is_in_game_ui_visible():
-                return True
-
         if not logged_waiting:
             print("Waiting for Viking Rise loading screen to finish...", flush=True)
             logged_waiting = True
-        interruptible_sleep(poll_interval)
+        interruptible_sleep(min(poll_interval, deadline - now))
 
 
 def ensure_game_running(
@@ -552,27 +720,33 @@ def ensure_game_running(
         if _find_window_hwnd(config.GAME_WINDOW_TITLE, exclude_substring="launcher") is not None:
             focus_game_window()
             remaining = max(1.0, game_deadline - time.monotonic())
-            return wait_for_in_game_ui(timeout=remaining, poll_interval=2.0)
+            return wait_for_in_game_ui(timeout=remaining, poll_interval=1.5)
         interruptible_sleep(2.0)
 
     return False
 
 
-def dismiss_ads(max_attempts: int = 6) -> int:
-    """Clear popup modals/ads using ``btn_ok.png``, ``btn_close_ad*.png``, or ``Esc``.
+def dismiss_ads(max_attempts: int = 6, allow_escape: bool = True) -> int:
+    """Clear popup modals/ads using ``btn_ok.png``, ``btn_close_ad*.png``, or at most one ``Esc``.
 
-    Before each attempt, checks whether ``btn_search_icon.png`` or
-    ``btn_world_map.png`` is already visible; if so, stops immediately to avoid
-    triggering the Exit Game dialog with ``Esc``.
+    Before each attempt, checks ``btn_retry.png`` (via ``handle_network_error``)
+    and whether ``btn_search_icon.png`` or ``btn_world_map.png`` is already
+    visible; if so, stops immediately to avoid triggering the Exit Game dialog.
 
+    When ``allow_escape`` is True, sends at most one ``Esc`` per call.
     Returns the number of modal/ad close actions performed.
     """
     used_actions = 0
+    esc_used = False
     ok_tpl_name = _resolve_template_name("ok_button")
     ok_path = vision.resolve_template_path(ok_tpl_name)
 
     for _ in range(max(0, max_attempts)):
         check_stop()
+        if _is_retry_button_visible():
+            handle_network_error(max_retries=3)
+            return 0
+
         if is_main_hud_clear():
             if used_actions > 0:
                 print(
@@ -598,9 +772,21 @@ def dismiss_ads(max_attempts: int = 6) -> int:
         if closed_with_x:
             continue
 
+        if not allow_escape or esc_used:
+            break
+
+        if _is_retry_button_visible():
+            handle_network_error(max_retries=3)
+            return 0
+
+        if is_main_hud_clear():
+            break
+
         press_escape(post_delay=0.0)
         interruptible_sleep((0.7, 1.0))
+        esc_used = True
         used_actions += 1
 
-    print(f"[ADS] dismiss_ads finished ({used_actions} close/Esc action(s) used).", flush=True)
+    if used_actions > 0:
+        print(f"[ADS] dismiss_ads finished ({used_actions} close/Esc action(s) used).", flush=True)
     return used_actions

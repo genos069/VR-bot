@@ -40,6 +40,7 @@ class MatchResult:
 _template_cache: dict[tuple[str, bool], np.ndarray] = {}
 _ocr_engine: Any | None = None
 _MARCH_RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
+_SPINNER_RING_MASK_CACHE: dict[tuple[int, int], np.ndarray] = {}
 
 
 def clear_template_cache() -> None:
@@ -123,6 +124,22 @@ def capture_screen(
         # mss returns BGRA; drop alpha and ensure contiguous BGR memory for OpenCV.
         frame = np.ascontiguousarray(np.asarray(raw)[:, :, :3])
         return frame, int(target["left"]), int(target["top"])
+
+
+def capture_region(region: tuple[int, int, int, int] | dict[str, int]) -> np.ndarray:
+    """Capture a specific ``(left, top, width, height)`` or dict region as BGR."""
+    if isinstance(region, dict):
+        region_dict = region
+    else:
+        left, top, width, height = region
+        region_dict = {
+            "left": int(left),
+            "top": int(top),
+            "width": int(width),
+            "height": int(height),
+        }
+    frame, _, _ = capture_screen(region=region_dict)
+    return frame
 
 
 def match_template(
@@ -276,3 +293,42 @@ def read_march_counter() -> tuple[int, int] | None:
         return _run_ocr_on_crop(ocr_engine, otsu)
     except Exception:
         return None
+
+
+def _get_spinner_ring_mask(height: int, width: int) -> np.ndarray:
+    """Return cached boolean mask for the 12-spoke spinner annulus (24 <= r <= 74)."""
+    key = (height, width)
+    cached = _SPINNER_RING_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cy, cx = height // 2, width // 2
+    y_coords, x_coords = np.ogrid[:height, :width]
+    dist_sq = (x_coords - cx) ** 2 + (y_coords - cy) ** 2
+    mask = (dist_sq >= 24 ** 2) & (dist_sq <= 74 ** 2)
+    _SPINNER_RING_MASK_CACHE[key] = mask
+    return mask
+
+
+def is_loading_spinner_visible(frame: np.ndarray | None = None) -> bool:
+    """Return True if the centered white 12-spoke loading spinner is visible."""
+    left, top, width, height = config.SPINNER_REGION
+    if frame is None:
+        crop = capture_region(config.SPINNER_REGION)
+    elif frame.shape[:2] == (height, width):
+        crop = frame
+    else:
+        crop = frame[top : top + height, left : left + width]
+
+    if crop.size == 0:
+        return False
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    ring_mask = _get_spinner_ring_mask(crop.shape[0], crop.shape[1])
+    total_ring_pixels = int(np.count_nonzero(ring_mask))
+    if total_ring_pixels <= 0:
+        return False
+
+    white_mask = (hsv[:, :, 1] <= 30) & (hsv[:, :, 2] >= 225)
+    white_pixels_in_ring = int(np.count_nonzero(ring_mask & white_mask))
+    white_ratio = white_pixels_in_ring / total_ring_pixels
+    return 0.07 <= white_ratio <= 0.38
