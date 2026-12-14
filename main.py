@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 import random
@@ -27,6 +28,15 @@ class State(Enum):
     CHECK_QUEUE = "CHECK_QUEUE"
     SEARCH = "SEARCH"
     DISPATCH = "DISPATCH"
+
+
+@dataclass
+class BotSession:
+    """Mutable runtime state tracked across FSM transitions."""
+
+    tribe_mine_occupied: bool = False
+    last_tribe_mine_attempt: float = 0.0
+    is_tribe_mine_dispatch: bool = False
 
 
 def log(state: State | str, message: str) -> None:
@@ -99,42 +109,85 @@ def handle_env_check() -> State:
     return State.ENV_CHECK
 
 
-def handle_check_queue() -> State:
-    """Read X/Y march counter via OCR (falling back to marches_full.png)."""
+def handle_check_queue(session: BotSession | None = None) -> tuple[State, str | None]:
+    """Read X/Y march counter via OCR and check Tribe Mine when eligible."""
+    if session is None:
+        session = BotSession()
+
     actions.wait_if_loading_spinner()
     actions.check_stop()
     counts = vision.read_march_counter()
     if counts is not None:
         current, max_marches = counts
         log(State.CHECK_QUEUE, f"Marches: {current}/{max_marches}")
+        if current == 0:
+            session.tribe_mine_occupied = False
         if current >= max_marches:
             sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
             log(State.CHECK_QUEUE, f"All marches busy. Sleeping {sleep_s:.1f}s...")
             actions.interruptible_sleep(sleep_s)
-            return State.ENV_CHECK
-        return State.SEARCH
+            return State.ENV_CHECK, None
+    else:
+        # OCR fallback when frame is blurry or unreadable.
+        try:
+            match = vision.find_template(
+                config.TEMPLATES["marches_full"],
+                region=config.MARCH_COUNTER_REGION,
+                threshold=0.90,
+            )
+            log(
+                State.CHECK_QUEUE,
+                f"Debug: OCR unreadable; fallback marches_full.png "
+                f"confidence={match.confidence:.3f} (thresh=0.90).",
+            )
+            if match.found:
+                sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
+                log(State.CHECK_QUEUE, f"All marches busy (fallback). Sleeping {sleep_s:.1f}s...")
+                actions.interruptible_sleep(sleep_s)
+                return State.ENV_CHECK, None
+            session.tribe_mine_occupied = False
+        except (FileNotFoundError, ValueError) as exc:
+            log(State.CHECK_QUEUE, f"Debug: OCR unreadable and fallback skipped ({exc}).")
+            session.tribe_mine_occupied = False
 
-    # OCR fallback when frame is blurry or unreadable.
-    try:
-        match = vision.find_template(
-            config.TEMPLATES["marches_full"],
-            region=config.MARCH_COUNTER_REGION,
-            threshold=0.90,
-        )
-        log(
-            State.CHECK_QUEUE,
-            f"Debug: OCR unreadable; fallback marches_full.png "
-            f"confidence={match.confidence:.3f} (thresh=0.90).",
-        )
-        if match.found:
+    if config.TRIBE_MINE_MODE != "off":
+        now = time.time()
+        recheck_due = (now - session.last_tribe_mine_attempt) >= config.TRIBE_MINE_RECHECK_SECONDS
+        if not session.tribe_mine_occupied or recheck_due:
+            session.last_tribe_mine_attempt = now
+            log(
+                State.CHECK_QUEUE,
+                f"Checking Tribe Resource Center (mode={config.TRIBE_MINE_MODE})...",
+            )
+            found_tribe, tribe_res = actions.navigate_to_tribe_mine(
+                config.TRIBE_MINE_RESOURCES
+            )
+            actions.check_stop()
+            if found_tribe:
+                session.is_tribe_mine_dispatch = True
+                log(
+                    State.CHECK_QUEUE,
+                    f"Active Tribe Mine located ({tribe_res}); transitioning to DISPATCH.",
+                )
+                return State.DISPATCH, tribe_res
+
+            session.tribe_mine_occupied = True
+            log(
+                State.CHECK_QUEUE,
+                f"No active/allowed Tribe Mine found; next recheck in "
+                f"{config.TRIBE_MINE_RECHECK_SECONDS:.0f}s.",
+            )
+
+        if config.TRIBE_MINE_MODE == "only":
             sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
-            log(State.CHECK_QUEUE, f"All marches busy (fallback). Sleeping {sleep_s:.1f}s...")
+            log(
+                State.CHECK_QUEUE,
+                f"TRIBE_MINE_MODE=only and Tribe Mine unavailable; sleeping {sleep_s:.1f}s...",
+            )
             actions.interruptible_sleep(sleep_s)
-            return State.ENV_CHECK
-    except (FileNotFoundError, ValueError) as exc:
-        log(State.CHECK_QUEUE, f"Debug: OCR unreadable and fallback skipped ({exc}).")
+            return State.ENV_CHECK, None
 
-    return State.SEARCH
+    return State.SEARCH, None
 
 
 def _open_search_panel() -> bool:
@@ -314,76 +367,134 @@ def _wait_for_gather(
     return None
 
 
+def _abort_tribe_dispatch(
+    session: BotSession,
+    message: str,
+    *,
+    only_next_state: State,
+) -> tuple[State, int, bool]:
+    """Handle unavailable/full Tribe Mine by locking it and falling back cleanly."""
+    session.tribe_mine_occupied = True
+    session.is_tribe_mine_dispatch = False
+    log(State.DISPATCH, message)
+    if config.TRIBE_MINE_MODE == "only":
+        sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
+        log(
+            State.DISPATCH,
+            f"TRIBE_MINE_MODE=only; sleeping {sleep_s:.1f}s before {only_next_state.value}...",
+        )
+        actions.interruptible_sleep(sleep_s)
+        return only_next_state, 0, False
+    return State.SEARCH, 0, False
+
+
 def handle_dispatch(
     resource: str | None,
     *,
     dry_run: bool = False,
     create_failures: int = 0,
+    session: BotSession | None = None,
 ) -> tuple[State, int, bool]:
-    """Wait for the panned mine and execute Gather -> Create -> March.
+    """Wait for the panned mine and execute Gather -> [Dispatch Troops] -> Create -> March.
 
     Returns ``(next_state, updated_create_failures, dispatch_succeeded)``.
     """
-    actions.wait_if_loading_spinner()
-    actions.check_stop()
-    pan_wait = random.uniform(1.0, 1.3)
-    log(State.DISPATCH, f"Waiting {pan_wait:.2f}s for camera pan...")
-    actions.interruptible_sleep(pan_wait)
+    if session is None:
+        session = BotSession()
+    is_tribe = session.is_tribe_mine_dispatch
 
-    actions.wait_if_loading_spinner()
-    actions.check_stop()
-    gather_match = _wait_for_gather(timeout=2.5, poll_interval=0.3)
-    if gather_match is None or gather_match.center is None:
-        log(
-            State.DISPATCH,
-            "Resource node not spawned (btn_gather.png not found); "
-            "resetting via Inner City (Space) and restarting from ENV_CHECK.",
-        )
-        actions.toggle_map(post_delay=0.0)
-        actions.interruptible_sleep(2.5)
-        return State.ENV_CHECK, 0, False
+    try:
+        actions.wait_if_loading_spinner()
+        actions.check_stop()
+        pan_wait = random.uniform(1.0, 1.3)
+        log(State.DISPATCH, f"Waiting {pan_wait:.2f}s for camera pan...")
+        actions.interruptible_sleep(pan_wait)
 
-    actions.human_click(gather_match.center[0], gather_match.center[1])
+        actions.wait_if_loading_spinner()
+        actions.check_stop()
+        gather_match = _wait_for_gather(timeout=2.5, poll_interval=0.3)
+        if gather_match is None or gather_match.center is None:
+            if is_tribe:
+                return _abort_tribe_dispatch(
+                    session,
+                    "Tribe Mine already occupied (1 march limit) or unavailable; switching to normal nodes.",
+                    only_next_state=State.ENV_CHECK,
+                )
 
-    actions.interruptible_sleep(random.uniform(0.8, 1.2))
-
-    if not actions.click_template("create", retries=2):
-        updated_failures = create_failures + 1
-        _abort_dispatch("btn_create.png not found.")
-        if updated_failures >= 2:
-            sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
             log(
                 State.DISPATCH,
-                f"btn_create.png missing twice in a row; treating queue as full. "
-                f"Sleeping {sleep_s:.1f}s...",
+                "Resource node not spawned (btn_gather.png not found); "
+                "resetting via Inner City (Space) and restarting from ENV_CHECK.",
             )
-            actions.interruptible_sleep(sleep_s)
+            actions.toggle_map(post_delay=0.0)
+            actions.interruptible_sleep(2.5)
             return State.ENV_CHECK, 0, False
-        return State.ENV_CHECK, updated_failures, False
 
-    actions.interruptible_sleep(random.uniform(0.8, 1.2))
+        actions.human_click(gather_match.center[0], gather_match.center[1])
 
-    if dry_run:
-        march_match = vision.find_template(config.TEMPLATES["march"])
-        if not march_match.found:
-            return _abort_dispatch("[DRY-RUN] btn_march.png not found."), 0, False
+        actions.interruptible_sleep(random.uniform(0.8, 1.2))
 
-        log(
-            State.DISPATCH,
-            f"[DRY-RUN] Verified btn_march.png (confidence={march_match.confidence:.3f}) "
-            f"for {resource or 'resource'}; pressing Esc instead of marching.",
-        )
-        actions.press_escape(post_delay=(0.3, 0.5))
-        actions.press_escape(post_delay=(0.3, 0.5))
+        if is_tribe:
+            if actions.click_template("dispatch_troops"):
+                log(
+                    State.DISPATCH,
+                    "Clicked 'Dispatch Troops' on Tribe Mine Reinforcements screen.",
+                )
+                actions.interruptible_sleep(random.uniform(0.8, 1.2))
+            else:
+                actions.press_key("esc", post_delay=0.6)
+                return _abort_tribe_dispatch(
+                    session,
+                    "Tribe Mine Reinforcements unavailable or full; switching to normal nodes.",
+                    only_next_state=State.CHECK_QUEUE,
+                )
+
+        if not actions.click_template("create", retries=2):
+            updated_failures = create_failures + 1
+            _abort_dispatch("btn_create.png not found.")
+            if updated_failures >= 2:
+                sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
+                log(
+                    State.DISPATCH,
+                    f"btn_create.png missing twice in a row; treating queue as full. "
+                    f"Sleeping {sleep_s:.1f}s...",
+                )
+                actions.interruptible_sleep(sleep_s)
+                return State.ENV_CHECK, 0, False
+            return State.ENV_CHECK, updated_failures, False
+
+        actions.interruptible_sleep(random.uniform(0.8, 1.2))
+
+        if dry_run:
+            march_match = vision.find_template(config.TEMPLATES["march"])
+            if not march_match.found:
+                return _abort_dispatch("[DRY-RUN] btn_march.png not found."), 0, False
+
+            target_desc = f"Tribe Mine ({resource or 'resource'})" if is_tribe else (resource or "resource")
+            log(
+                State.DISPATCH,
+                f"[DRY-RUN] Verified btn_march.png (confidence={march_match.confidence:.3f}) "
+                f"for {target_desc}; pressing Esc instead of marching.",
+            )
+            if is_tribe:
+                session.tribe_mine_occupied = True
+            actions.press_escape(post_delay=(0.3, 0.5))
+            actions.press_escape(post_delay=(0.3, 0.5))
+            actions.interruptible_sleep(random.uniform(1.5, 2.5))
+            return State.ENV_CHECK, 0, True
+
+        if not actions.click_template("march", retries=2):
+            return _abort_dispatch("btn_march.png not found."), 0, False
+
+        if is_tribe:
+            session.tribe_mine_occupied = True
+            log(State.DISPATCH, f"Dispatched march to Tribe Mine ({resource or 'resource'}).")
+        else:
+            log(State.DISPATCH, f"Dispatched march to Level {config.TARGET_RESOURCE_LEVEL} {resource or 'mine'}.")
         actions.interruptible_sleep(random.uniform(1.5, 2.5))
         return State.ENV_CHECK, 0, True
-
-    if not actions.click_template("march", retries=2):
-        return _abort_dispatch("btn_march.png not found."), 0, False
-
-    log(State.DISPATCH, f"Dispatched march to Level {config.TARGET_RESOURCE_LEVEL} {resource or 'mine'}.")
-    actions.interruptible_sleep(random.uniform(1.5, 2.5))
-    return State.ENV_CHECK, 0, True
+    finally:
+        session.is_tribe_mine_dispatch = False
 
 
 def run_bot(*, dry_run: bool = False, max_cycles: int = 0) -> None:
@@ -401,6 +512,7 @@ def run_bot(*, dry_run: bool = False, max_cycles: int = 0) -> None:
     completed_cycles = 0
     consecutive_create_failures = 0
     rotation_index = 0
+    session = BotSession()
 
     try:
         while not actions.is_stopped():
@@ -411,18 +523,20 @@ def run_bot(*, dry_run: bool = False, max_cycles: int = 0) -> None:
             elif state == State.ENV_CHECK:
                 state = handle_env_check()
             elif state == State.CHECK_QUEUE:
-                state = handle_check_queue()
+                state, selected_resource = handle_check_queue(session)
             elif state == State.SEARCH:
                 state, selected_resource = handle_search(rotation_index)
             elif state == State.DISPATCH:
+                was_tribe = session.is_tribe_mine_dispatch
                 state, consecutive_create_failures, dispatched = handle_dispatch(
                     selected_resource,
                     dry_run=dry_run,
                     create_failures=consecutive_create_failures,
+                    session=session,
                 )
                 selected_resource = None
                 if dispatched:
-                    if config.MARCH_RESOURCE_ORDER:
+                    if not was_tribe and config.MARCH_RESOURCE_ORDER:
                         rotation_index = (rotation_index + 1) % len(
                             config.MARCH_RESOURCE_ORDER
                         )

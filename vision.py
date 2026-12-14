@@ -332,3 +332,39 @@ def is_loading_spinner_visible(frame: np.ndarray | None = None) -> bool:
     white_pixels_in_ring = int(np.count_nonzero(ring_mask & white_mask))
     white_ratio = white_pixels_in_ring / total_ring_pixels
     return 0.07 <= white_ratio <= 0.38
+
+
+def find_blue_coord_link(
+    region: tuple[int, int, int, int],
+    frame: np.ndarray | None = None,
+) -> tuple[int, int] | None:
+    """Return desktop ``(cx, cy)`` of the blue coordinate link in ``region``, or ``None``."""
+    x, y, w, h = region
+    if w <= 0 or h <= 0:
+        return None
+
+    if frame is None:
+        crop = capture_region(region)
+    elif frame.shape[:2] == (h, w):
+        crop = frame
+    else:
+        crop = frame[y : y + h, x : x + w]
+
+    if crop.size == 0:
+        return None
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = (
+        (hsv[:, :, 0] >= 95)
+        & (hsv[:, :, 0] <= 125)
+        & (hsv[:, :, 1] >= 90)
+        & (hsv[:, :, 2] >= 110)
+    )
+    blue_count = int(np.count_nonzero(mask))
+    blue_ratio = blue_count / mask.size
+    if blue_count >= 40 and blue_ratio <= 0.35:
+        ys, xs = np.nonzero(mask)
+        cx = int(np.mean(xs))
+        cy = int(np.mean(ys))
+        return (x + cx, y + cy)
+    return None
