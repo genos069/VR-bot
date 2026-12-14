@@ -53,32 +53,44 @@ def handle_startup() -> State:
 
 def handle_env_check() -> State:
     """Ensure the game is on the World Map (verifying btn_search_icon.png)."""
+    actions.wait_if_loading_spinner()
+    actions.check_stop()
+    actions.handle_network_error(max_retries=3)
+    actions.check_stop()
+
     search_tpl = config.TEMPLATES["search_icon"]
     if vision.template_exists(search_tpl):
+        actions._network_retry_count = 0
         log(State.ENV_CHECK, "World Map confirmed.")
         return State.CHECK_QUEUE
 
     # If neither HUD icon is visible, clear blocking popups before pressing Space.
-    if not actions.is_main_hud_clear():
+    if actions.is_main_hud_clear():
+        actions._network_retry_count = 0
+    else:
         log(
             State.ENV_CHECK,
             "Main HUD obscured (no search icon or world map button); clearing popups...",
         )
         closed = actions.dismiss_ads()
+        actions.check_stop()
         if closed > 0:
             log(State.ENV_CHECK, f"Cleared {closed} blocking popup(s).")
             if vision.template_exists(search_tpl):
+                actions._network_retry_count = 0
                 log(State.ENV_CHECK, "World Map confirmed after clearing popups.")
                 return State.CHECK_QUEUE
 
     log(State.ENV_CHECK, "Search icon not visible; toggling map with Space...")
     actions.toggle_map(post_delay=(2.5, 3.5))
     if vision.template_exists(search_tpl):
+        actions._network_retry_count = 0
         log(State.ENV_CHECK, "World Map confirmed after Space toggle.")
         return State.CHECK_QUEUE
 
     if actions.click_template("world_map", retries=0, post_delay=(2.5, 3.5)):
         if vision.template_exists(search_tpl):
+            actions._network_retry_count = 0
             log(State.ENV_CHECK, "World Map confirmed via World Map button.")
             return State.CHECK_QUEUE
 
@@ -89,6 +101,8 @@ def handle_env_check() -> State:
 
 def handle_check_queue() -> State:
     """Read X/Y march counter via OCR (falling back to marches_full.png)."""
+    actions.wait_if_loading_spinner()
+    actions.check_stop()
     counts = vision.read_march_counter()
     if counts is not None:
         current, max_marches = counts
@@ -205,6 +219,8 @@ def handle_search(rotation_index: int = 0) -> tuple[State, str | None]:
 
     Returns ``(next_state, matched_resource_name)``.
     """
+    actions.wait_if_loading_spinner()
+    actions.check_stop()
     order_len = len(config.MARCH_RESOURCE_ORDER) or len(config.RESOURCE_PRIORITY)
     primary_target, attempt_order = build_search_order(rotation_index)
     step_num = (rotation_index % order_len) + 1
@@ -245,6 +261,8 @@ def handle_search(rotation_index: int = 0) -> tuple[State, str | None]:
             return State.ENV_CHECK, None
 
         actions.interruptible_sleep(0.8)
+        actions.wait_if_loading_spinner()
+        actions.check_stop()
         if _is_search_not_found(resource, not_found_tpl):
             continue
 
@@ -306,10 +324,14 @@ def handle_dispatch(
 
     Returns ``(next_state, updated_create_failures, dispatch_succeeded)``.
     """
+    actions.wait_if_loading_spinner()
+    actions.check_stop()
     pan_wait = random.uniform(1.0, 1.3)
     log(State.DISPATCH, f"Waiting {pan_wait:.2f}s for camera pan...")
     actions.interruptible_sleep(pan_wait)
 
+    actions.wait_if_loading_spinner()
+    actions.check_stop()
     gather_match = _wait_for_gather(timeout=2.5, poll_interval=0.3)
     if gather_match is None or gather_match.center is None:
         log(

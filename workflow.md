@@ -33,9 +33,9 @@
 - [x] Verify all templates & static regions in `test_vision.py` (0.89–0.99 confidence)
 
 ### Milestone 2: Hands (Input Automation & Safety)
-- [x] Implement `actions.py` with `pydirectinput-rgx`
+- [x] Implement `actions.py` with `pydirectinput-rgx` and `trajectory.py` (Fitts's Law + Minimum Jerk + Cubic Bezier curves, `HUMAN_MOUSE_ENABLED`, `MOUSE_SPEED_SCALE`, `35–85ms` click hold)
 - [x] Add global `F8` kill-switch (`stop_event`), `check_stop()`, and `interruptible_sleep(seconds)`
-- [x] Add humanized mouse actions: `human_click(x, y, jitter=3)` (`ACTION_DELAY_MIN`–`ACTION_DELAY_MAX` pre-delay, `0.15–0.35s` post-delay), `click_template(template_key, region=None, retries=2)`, and `click_center()`
+- [x] Add humanized mouse actions: `human_move(target_x, target_y, target_width=60)`, `human_click(x, y, jitter=3, target_width=60)` (`ACTION_DELAY_MIN`–`ACTION_DELAY_MAX` pre-delay, `35–85ms` press/release, `0.15–0.35s` post-delay), `click_template(...)` (passing matched template width), and `click_center()`
 - [x] Add keyboard shortcuts with randomized hold/release timing: `press_key(key)`, `toggle_map()` (`space`), `open_search()` (`s`), and `press_escape()` (`esc`)
 - [x] Add Level 10 `+` click helper (`click_level_plus` targeting `btn_level_plus.png`)
 - [x] Add startup & ad dismissal helpers: `ensure_game_running()` (warm-start skip + `VRLauncher.exe` HSV saturation check + 90s UI wait with 30s/10s fallback) and HUD-guarded `dismiss_ads(max_attempts=6)` (`btn_ok.png` → `btn_close_ad*.png` → `Esc`)
@@ -87,3 +87,8 @@
   - Updated `ensure_game_running()` and `wait_for_in_game_ui()` in `actions.py` to skip the loading-screen wait on warm starts, detect `btn_ok.png` and `btn_close_ad*.png` on cold starts, and trigger fallback `dismiss_ads()` after 30s (retrying every 10s).
   - Kept clean `DISPATCH` flow (`btn_gather.png` polling + `Space` reset if missing, keeping `"resume_search": "btn_resume_search.png"` in `config.py`), with micro-drag, `has_incoming_march_line()`, `read_popup_coords()`, `MARCH_LINE_PIXEL_THRESHOLD`, and `recent_targets` removed.
   - Added `QUEUE_CHECK_MIN` (10.0s) / `QUEUE_CHECK_MAX` (15.0s) to `.env`, `.env.example`, and `config.validate_config()` (`0 < min <= max`), updated `CHECK_QUEUE` and 2-strike `DISPATCH` sleeps in `main.py`, and removed 60s in-transit cycling from `SEARCH`.
+  - Created pure-math `trajectory.py` (`Point2D`, `SampledPoint`, `fitts_duration`, `minimum_jerk`, `generate_human_trajectory`), added `HUMAN_MOUSE_ENABLED` / `MOUSE_SPEED_SCALE` (`0.5–2.0`) to `.env`, `.env.example`, and `config.validate_config()`, and integrated `human_move()`, `35–85ms` press/release `human_click()`, and template-width forwarding in `actions.py`.
+  - Registered `"retry_button": "btn_retry.png"` (threshold `0.85`) in `config.py`, implemented `handle_network_error(max_retries=3, retry_wait=5.0)` in `actions.py` (halting cleanly via `stop_event.set()` after 3 failed attempts), guarded `dismiss_ads()` and every 2.0s poll tick of `wait_for_in_game_ui()` against network popups, and added `handle_network_error(max_retries=3)` at the top of `ENV_CHECK` in `main.py`.
+  - Updated `TEMPLATE_THRESHOLDS["btn_level_plus.png"]` in `config.py` to `0.86` to prevent false matches on gray dialog panels.
+  - Updated `dismiss_ads(max_attempts=6, allow_escape=True)` (capping `Esc` at 1 press per call and supporting `allow_escape=False`), updated `wait_for_in_game_ui()` to poll every `1.5s` without `Esc` during startup loading, upgraded `handle_network_error(max_retries=3, reconnect_timeout=25.0)` with persistent `_network_retry_count` and real-UI reconnection polling, and reset `actions._network_retry_count = 0` upon HUD confirmation in `ENV_CHECK`.
+  - Added `SPINNER_REGION = (880, 460, 160, 160)`, `SPINNER_CHECK_INTERVAL = 2.0`, and `SPINNER_MAX_WAIT = 30.0` in `config.py`, implemented `capture_region()` and annular white-spoke detector `is_loading_spinner_visible()` in `vision.py`, added `wait_if_loading_spinner()` and pre-input spinner guards in `human_click()`/`press_key()` in `actions.py`, and guarded `ENV_CHECK`, `CHECK_QUEUE`, `SEARCH`, and `DISPATCH` in `main.py`.
