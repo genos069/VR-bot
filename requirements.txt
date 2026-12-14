@@ -1,0 +1,8 @@
+mss
+opencv-python
+numpy
+pydirectinput-rgx
+keyboard
+requests
+rapidocr-onnxruntime
+python-dotenv

@@ -1,0 +1,11 @@
+# Environment & secrets
+.env
+
+# Python / virtualenv
+.venv/
+__pycache__/
+*.pyc
+
+# Generated debug & preview captures
+tools/debug_output/
+tools/previews/
