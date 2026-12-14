@@ -15,11 +15,13 @@ TEMPLATES_DIR = BASE_DIR / "templates"
 load_dotenv(BASE_DIR / ".env")
 
 VALID_RESOURCES: set[str] = {"gold", "stone", "lumber", "food"}
+VALID_TRIBE_MINE_MODES: set[str] = {"off", "hybrid", "only"}
 _DEFAULT_VRLAUNCHER_PATH: str = (
     r"C:\Program Files (x86)\Viking Rise\Launcher\VRLauncher.exe"
 )
 _DEFAULT_RESOURCE_PRIORITY: list[str] = ["gold", "stone", "lumber", "food"]
 _DEFAULT_MARCH_RESOURCE_ORDER: list[str] = ["gold", "lumber", "stone", "food"]
+_DEFAULT_TRIBE_MINE_RESOURCES: list[str] = ["gold", "stone", "lumber", "food"]
 
 
 def _get_env_or_default(name: str, default: str) -> str:
@@ -158,6 +160,8 @@ def validate_config() -> None:
     global QUEUE_CHECK_MIN, QUEUE_CHECK_MAX, FULL_QUEUE_SLEEP
     global HUMAN_MOUSE_ENABLED, MOUSE_SPEED_SCALE
     global RESOURCE_PRIORITY, MARCH_RESOURCE_ORDER
+    global TRIBE_MINE_MODE, TRIBE_MINE_RESOURCES, TRIBE_MINE_RECHECK_SECONDS
+    global TRIBE_SCROLL_SETTLE_MIN, TRIBE_SCROLL_SETTLE_MAX
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -227,6 +231,52 @@ def validate_config() -> None:
             )
         priority_entries = deduped_priority
 
+    # 5. Tribe Resource Center settings
+    raw_tribe_mode = _get_env_or_default("TRIBE_MINE_MODE", "hybrid").lower()
+    tribe_mode: str | None = None
+    if raw_tribe_mode not in VALID_TRIBE_MINE_MODES:
+        errors.append(
+            f"[CONFIG ERROR] TRIBE_MINE_MODE={raw_tribe_mode!r} must be one of "
+            f"{sorted(VALID_TRIBE_MINE_MODES)} in .env."
+        )
+    else:
+        tribe_mode = raw_tribe_mode
+
+    tribe_resources = _validate_resource_env(
+        "TRIBE_MINE_RESOURCES", _DEFAULT_TRIBE_MINE_RESOURCES, errors
+    )
+    if tribe_resources is not None:
+        deduped_tribe = list(dict.fromkeys(tribe_resources))
+        if len(deduped_tribe) < len(tribe_resources):
+            warnings.append(
+                f"[CONFIG WARNING] Removed duplicate entries from TRIBE_MINE_RESOURCES "
+                f"-> {deduped_tribe}."
+            )
+        tribe_resources = deduped_tribe
+
+    raw_recheck = _get_env_or_default("TRIBE_MINE_RECHECK_SECONDS", "600")
+    tribe_recheck: float | None = None
+    try:
+        tribe_recheck = float(raw_recheck)
+    except ValueError:
+        errors.append(
+            f"[CONFIG ERROR] TRIBE_MINE_RECHECK_SECONDS={raw_recheck!r} is not a valid number in .env."
+        )
+    else:
+        if tribe_recheck < 30:
+            errors.append(
+                f"[CONFIG ERROR] TRIBE_MINE_RECHECK_SECONDS={tribe_recheck} must be >= 30 in .env."
+            )
+
+    tribe_settle = _validate_float_range(
+        "TRIBE_SCROLL_SETTLE_MIN",
+        "TRIBE_SCROLL_SETTLE_MAX",
+        "1.5",
+        "2.0",
+        errors,
+        allow_zero=True,
+    )
+
     for warn in warnings:
         print(warn, flush=True)
 
@@ -238,8 +288,11 @@ def validate_config() -> None:
     assert action_delays is not None and queue_delays is not None
     assert human_mouse is not None and speed_scale is not None
     assert march_entries is not None and priority_entries is not None
+    assert tribe_mode is not None and tribe_resources is not None
+    assert tribe_recheck is not None and tribe_settle is not None
     delay_min, delay_max = action_delays
     queue_min, queue_max = queue_delays
+    settle_min, settle_max = tribe_settle
     VRLAUNCHER_PATH = launcher_path
     ACTION_DELAY_MIN = delay_min
     ACTION_DELAY_MAX = delay_max
@@ -251,6 +304,11 @@ def validate_config() -> None:
     MOUSE_SPEED_SCALE = speed_scale
     MARCH_RESOURCE_ORDER = march_entries
     RESOURCE_PRIORITY = priority_entries
+    TRIBE_MINE_MODE = tribe_mode
+    TRIBE_MINE_RESOURCES = tribe_resources
+    TRIBE_MINE_RECHECK_SECONDS = tribe_recheck
+    TRIBE_SCROLL_SETTLE_MIN = settle_min
+    TRIBE_SCROLL_SETTLE_MAX = settle_max
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +350,15 @@ CENTER_ALERT_REGION: dict[str, int] = {
 
 SPINNER_REGION: tuple[int, int, int, int] = (880, 460, 160, 160)
 
+# Tribe Resource Center card lower-half regions (x, y, w, h) at 1920x1080:
+# Row 1 indices map 0 -> food, 1 -> lumber, 2 -> stone; Row 2 index 0 -> gold.
+TRIBE_CARD_COORD_REGIONS: list[tuple[int, int, int, int]] = [
+    (540, 580, 350, 240),
+    (970, 580, 350, 240),
+    (1400, 580, 350, 240),
+]
+TRIBE_ROW1_RESOURCES: tuple[str, str, str] = ("food", "lumber", "stone")
+
 # ---------------------------------------------------------------------------
 # Template Filenames (stored inside templates/)
 # ---------------------------------------------------------------------------
@@ -311,10 +378,16 @@ TEMPLATES: dict[str, str] = {
     "search_go": "btn_search_go.png",
     "not_found": "msg_not_found.png",
     "gather": "btn_gather.png",
+    "dispatch_troops": "btn_dispatch_troops.png",
     "create": "btn_create.png",
     "march": "btn_march.png",
     "resume_search": "btn_resume_search.png",
     "retry_button": "btn_retry.png",
+    "tribe_territory_btn": "btn_tribe_territory.png",
+    "tribe_territory_active": "tab_tribe_territory_active.png",
+    "tribe_territory_inactive": "tab_tribe_territory_inactive.png",
+    "tribe_res_center_active": "tab_tribe_resource_center_active.png",
+    "tribe_res_center_inactive": "tab_tribe_resource_center_inactive.png",
 }
 
 # ---------------------------------------------------------------------------
@@ -360,6 +433,12 @@ TEMPLATE_THRESHOLDS: dict[str, float] = {
     "marches_full.png": 0.85,
     "msg_not_found.png": 0.80,
     "btn_retry.png": 0.85,
+    "btn_dispatch_troops.png": 0.85,
+    "btn_tribe_territory.png": 0.82,
+    "tab_tribe_territory_active.png": 0.82,
+    "tab_tribe_territory_inactive.png": 0.82,
+    "tab_tribe_resource_center_active.png": 0.82,
+    "tab_tribe_resource_center_inactive.png": 0.82,
 }
 
 # ---------------------------------------------------------------------------
@@ -383,6 +462,21 @@ ACTION_DELAY_MIN: float = _parse_float_safe("ACTION_DELAY_MIN", 0.15)
 ACTION_DELAY_MAX: float = _parse_float_safe("ACTION_DELAY_MAX", 0.35)
 SPINNER_CHECK_INTERVAL: float = 2.0
 SPINNER_MAX_WAIT: float = 30.0
+
+# ---------------------------------------------------------------------------
+# Tribe Resource Center ("Tribe Mine") Settings (from .env)
+# ---------------------------------------------------------------------------
+TRIBE_MINE_MODE: str = (
+    os.getenv("TRIBE_MINE_MODE", "hybrid").strip().lower() or "hybrid"
+)
+TRIBE_MINE_RESOURCES: list[str] = _safe_initial_resources(
+    "TRIBE_MINE_RESOURCES",
+    _DEFAULT_TRIBE_MINE_RESOURCES,
+    dedupe=True,
+)
+TRIBE_MINE_RECHECK_SECONDS: float = _parse_float_safe("TRIBE_MINE_RECHECK_SECONDS", 600.0)
+TRIBE_SCROLL_SETTLE_MIN: float = _parse_float_safe("TRIBE_SCROLL_SETTLE_MIN", 1.5)
+TRIBE_SCROLL_SETTLE_MAX: float = _parse_float_safe("TRIBE_SCROLL_SETTLE_MAX", 2.0)
 PRE_CLICK_DELAY: tuple[float, float] = (ACTION_DELAY_MIN, ACTION_DELAY_MAX)
 POST_CLICK_DELAY: tuple[float, float] = (0.6, 1.1)
 KEY_PRESS_DELAY: tuple[float, float] = (0.4, 0.8)

@@ -597,16 +597,20 @@ def handle_network_error(
 def wait_for_in_game_ui(
     timeout: float = config.GAME_LOAD_TIMEOUT,
     poll_interval: float = 1.5,
+    esc_fallback_after: float = 35.0,
+    esc_fallback_interval: float = 4.0,
 ) -> bool:
     """Poll every ``poll_interval`` seconds until ``world_map`` or ``search_icon`` loads.
 
-    Checks ``retry_button`` first on each tick, then clicks any visible
-    ``ok_button`` or ``btn_close_ad*.png`` banners via
-    ``dismiss_ads(allow_escape=False)`` without sending ``Esc`` on the loading
-    screen.
+    Checks ``retry_button`` first, then main HUD (``world_map`` / ``search_icon``),
+    then ``ok_button`` / ``btn_close_ad*.png`` banners via
+    ``dismiss_ads(allow_escape=False)``. Once ``elapsed >= 35.0s`` with no
+    network popup or main HUD visible, sends at most one ``Esc`` every ``4.0s``
+    to clear full-screen post-load promo banners.
     """
     start = time.monotonic()
     deadline = start + max(1.0, timeout)
+    last_esc_at = float("-inf")
     logged_waiting = False
 
     while True:
@@ -615,6 +619,9 @@ def wait_for_in_game_ui(
             handle_network_error(max_retries=3)
             check_stop()
             continue
+
+        if is_main_hud_clear():
+            return True
 
         dismiss_ads(max_attempts=2, allow_escape=False)
         check_stop()
@@ -626,10 +633,29 @@ def wait_for_in_game_ui(
         if now >= deadline:
             return False
 
+        elapsed = now - start
+        if (
+            elapsed >= esc_fallback_after
+            and (now - last_esc_at) >= esc_fallback_interval
+            and not _is_retry_button_visible()
+            and not is_main_hud_clear()
+        ):
+            print(
+                f"[STARTUP] HUD still obscured at {elapsed:.0f}s; pressing Esc to clear startup banner...",
+                flush=True,
+            )
+            press_escape(post_delay=(0.7, 1.0))
+            last_esc_at = time.monotonic()
+            if is_main_hud_clear():
+                return True
+
         if not logged_waiting:
             print("Waiting for Viking Rise loading screen to finish...", flush=True)
             logged_waiting = True
-        interruptible_sleep(min(poll_interval, deadline - now))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        interruptible_sleep(min(poll_interval, remaining))
 
 
 def ensure_game_running(
@@ -790,3 +816,162 @@ def dismiss_ads(max_attempts: int = 6, allow_escape: bool = True) -> int:
     if used_actions > 0:
         print(f"[ADS] dismiss_ads finished ({used_actions} close/Esc action(s) used).", flush=True)
     return used_actions
+
+
+# ---------------------------------------------------------------------------
+# Tribe Resource Center ("Tribe Mine") Navigation
+# ---------------------------------------------------------------------------
+def _click_template_if_file(
+    template_key: str,
+    *,
+    retries: int = 2,
+    post_delay: float | tuple[float, float] = (0.8, 1.2),
+) -> bool:
+    """Click ``template_key`` only if its PNG exists in ``TEMPLATES_DIR``."""
+    tpl_name = _resolve_template_name(template_key)
+    if not vision.resolve_template_path(tpl_name).is_file():
+        return False
+    return click_template(template_key, retries=retries, post_delay=post_delay)
+
+
+def _template_exists_if_file(template_key: str) -> bool:
+    """Return True if ``template_key`` PNG exists on disk and matches on screen."""
+    tpl_name = _resolve_template_name(template_key)
+    if not vision.resolve_template_path(tpl_name).is_file():
+        return False
+    return vision.template_exists(tpl_name)
+
+
+def open_tribe_menu() -> None:
+    """Open the Tribe menu via the 'P' hotkey and wait 1.0-1.4s."""
+    press_key("p", post_delay=(1.0, 1.4))
+
+
+def drag_scroll_down(
+    x: int = 1140,
+    y_start: int = 760,
+    y_end: int = 260,
+    duration: float = 0.45,
+) -> None:
+    """Smoothly drag down inside a UI list and wait for scroll inertia to settle."""
+    vision.enable_dpi_awareness()
+    check_stop()
+    wait_if_loading_spinner()
+    check_stop()
+
+    if config.HUMAN_MOUSE_ENABLED:
+        human_move(x, y_start, target_width=60)
+    else:
+        pydirectinput.moveTo(x, y_start)
+
+    steps = max(12, int(round(max(duration, 0.05) * 60.0)))
+    prev_pause = pydirectinput.PAUSE
+    pydirectinput.PAUSE = 0
+    pydirectinput.mouseDown(x=x, y=y_start, button="left")
+    try:
+        start_perf = time.perf_counter()
+        for step_idx in range(1, steps + 1):
+            check_stop()
+            tau = step_idx / steps
+            target_perf = start_perf + tau * max(duration, 0.01)
+            while True:
+                check_stop()
+                remaining = target_perf - time.perf_counter()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.005, remaining))
+            eased = trajectory.minimum_jerk(tau)
+            curr_y = int(round(y_start + (y_end - y_start) * eased))
+            pydirectinput.moveTo(x, curr_y)
+    finally:
+        pydirectinput.PAUSE = prev_pause
+        pydirectinput.mouseUp(x=x, y=y_end, button="left")
+
+    settle_delay = random.uniform(
+        config.TRIBE_SCROLL_SETTLE_MIN,
+        config.TRIBE_SCROLL_SETTLE_MAX,
+    )
+    interruptible_sleep(settle_delay)
+
+
+def _ensure_tab_active(
+    active_key: str,
+    inactive_key: str,
+    *,
+    fallback_coords: tuple[int, int],
+    post_delay: tuple[float, float],
+    already_active_msg: str,
+) -> None:
+    """Activate a Tribe UI tab unless its active variant is already matched."""
+    if _template_exists_if_file(active_key):
+        print(already_active_msg, flush=True)
+        return
+
+    if not _click_template_if_file(inactive_key, retries=1, post_delay=post_delay):
+        human_click(fallback_coords[0], fallback_coords[1], post_delay=post_delay)
+
+
+def navigate_to_tribe_mine(
+    allowed_resources: list[str],
+) -> tuple[bool, str | None]:
+    """Open Tribe -> Territory -> Resource Center and jump to an active mine.
+
+    Returns ``(True, resource_name)`` after clicking an active blue coordinate
+    link and waiting for the map jump/card open, or ``(False, None)`` after
+    backing out with two ``Esc`` presses if no allowed mine is active.
+    """
+    allowed = {str(res).strip().lower() for res in allowed_resources}
+    if not allowed:
+        return False, None
+
+    open_tribe_menu()
+
+    if not _click_template_if_file(
+        "tribe_territory_btn", retries=2, post_delay=(0.8, 1.2)
+    ):
+        interruptible_sleep((0.8, 1.2))
+
+    _ensure_tab_active(
+        "tribe_territory_active",
+        "tribe_territory_inactive",
+        fallback_coords=(390, 930),
+        post_delay=(0.6, 0.9),
+        already_active_msg="[TRIBE] Tribe Territory tab already active.",
+    )
+
+    _ensure_tab_active(
+        "tribe_res_center_active",
+        "tribe_res_center_inactive",
+        fallback_coords=(155, 280),
+        post_delay=(0.8, 1.2),
+        already_active_msg="[TRIBE] Tribe Resource Center tab already active.",
+    )
+
+    def _click_coord_if_active(res: str, region: tuple[int, int, int, int]) -> bool:
+        coord_pos = vision.find_blue_coord_link(region)
+        if coord_pos is None:
+            return False
+        print(
+            f"[TRIBE] Found active {res} mine link at {coord_pos}; clicking...",
+            flush=True,
+        )
+        human_click(coord_pos[0], coord_pos[1], post_delay=(1.5, 2.0))
+        return True
+
+    for idx, res in enumerate(config.TRIBE_ROW1_RESOURCES):
+        check_stop()
+        if res not in allowed:
+            continue
+        if _click_coord_if_active(res, config.TRIBE_CARD_COORD_REGIONS[idx]):
+            return True, res
+
+    drag_scroll_down()
+    check_stop()
+    if "gold" in allowed and _click_coord_if_active(
+        "gold", config.TRIBE_CARD_COORD_REGIONS[0]
+    ):
+        return True, "gold"
+
+    press_escape(post_delay=0.5)
+    press_escape(post_delay=0.5)
+    return False, None
