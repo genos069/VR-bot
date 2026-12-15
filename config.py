@@ -378,6 +378,7 @@ TEMPLATES: dict[str, str] = {
     "search_go": "btn_search_go.png",
     "not_found": "msg_not_found.png",
     "gather": "btn_gather.png",
+    "recall": "btn_recall.png",
     "dispatch_troops": "btn_dispatch_troops.png",
     "create": "btn_create.png",
     "march": "btn_march.png",
@@ -420,19 +421,21 @@ LEVEL_PLUS_CLICK_INTERVAL: tuple[float, float] = (0.08, 0.16)
 # Vision / OpenCV Template Matching Settings
 # ---------------------------------------------------------------------------
 DEFAULT_CONFIDENCE: float = 0.80
-CLOSE_AD_CONFIDENCE: float = 0.88
+CLOSE_AD_CONFIDENCE: float = 0.78
 MATCH_GRAYSCALE: bool = False
 
 # Optional per-template confidence overrides (defaults to DEFAULT_CONFIDENCE).
 TEMPLATE_THRESHOLDS: dict[str, float] = {
     "btn_launch_game.png": 0.80,
     "btn_ok.png": 0.85,
-    "btn_close_ad.png": CLOSE_AD_CONFIDENCE,
+    "btn_close_ad.png": 0.78,
     "btn_level_plus.png": 0.86,
     "search_lvl_10.png": 0.85,
     "marches_full.png": 0.85,
     "msg_not_found.png": 0.80,
     "btn_retry.png": 0.85,
+    "btn_gather.png": 0.88,
+    "btn_recall.png": 0.82,
     "btn_dispatch_troops.png": 0.85,
     "btn_tribe_territory.png": 0.82,
     "tab_tribe_territory_active.png": 0.82,
@@ -446,7 +449,7 @@ TEMPLATE_THRESHOLDS: dict[str, float] = {
 # ---------------------------------------------------------------------------
 LAUNCHER_STARTUP_WAIT: float = 15.0
 LAUNCHER_BUTTON_TIMEOUT: float = 60.0
-GAME_LOAD_TIMEOUT: float = 90.0
+GAME_LOAD_TIMEOUT: float = 110.0
 AD_DISMISS_MAX_ATTEMPTS: int = 5
 AD_CHECK_INTERVAL: tuple[float, float] = (0.8, 1.4)
 
