@@ -6,6 +6,7 @@ import csv
 import ctypes
 from ctypes import wintypes
 import io
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -597,21 +598,24 @@ def handle_network_error(
 def wait_for_in_game_ui(
     timeout: float = config.GAME_LOAD_TIMEOUT,
     poll_interval: float = 1.5,
-    esc_fallback_after: float = 35.0,
+    esc_fallback_after: float = 50.0,
     esc_fallback_interval: float = 4.0,
 ) -> bool:
     """Poll every ``poll_interval`` seconds until ``world_map`` or ``search_icon`` loads.
 
     Checks ``retry_button`` first, then main HUD (``world_map`` / ``search_icon``),
     then ``ok_button`` / ``btn_close_ad*.png`` banners via
-    ``dismiss_ads(allow_escape=False)``. Once ``elapsed >= 35.0s`` with no
-    network popup or main HUD visible, sends at most one ``Esc`` every ``4.0s``
-    to clear full-screen post-load promo banners.
+    ``dismiss_ads(allow_escape=False)``. Once ``elapsed >= 50.0s`` with no
+    network popup or main HUD visible, focuses the game window once, saves a
+    one-time debug screenshot if needed, and sends at most one ``Esc`` every
+    ``4.0s`` to clear full-screen post-load promo banners.
     """
     start = time.monotonic()
     deadline = start + max(1.0, timeout)
     last_esc_at = float("-inf")
     logged_waiting = False
+    did_focus_before_esc = False
+    saved_debug_ad = False
 
     while True:
         check_stop()
@@ -623,7 +627,7 @@ def wait_for_in_game_ui(
         if is_main_hud_clear():
             return True
 
-        dismiss_ads(max_attempts=2, allow_escape=False)
+        dismissed = dismiss_ads(max_attempts=2, allow_escape=False)
         check_stop()
 
         if is_main_hud_clear():
@@ -640,6 +644,17 @@ def wait_for_in_game_ui(
             and not _is_retry_button_visible()
             and not is_main_hud_clear()
         ):
+            if not did_focus_before_esc:
+                focus_game_window()
+                did_focus_before_esc = True
+            if not saved_debug_ad and dismissed == 0:
+                os.makedirs("logs", exist_ok=True)
+                cv2.imwrite("logs/startup_ad.png", vision.capture_full_screen())
+                saved_debug_ad = True
+                print(
+                    "[STARTUP] Saved unmatched startup ad screenshot to logs/startup_ad.png.",
+                    flush=True,
+                )
             print(
                 f"[STARTUP] HUD still obscured at {elapsed:.0f}s; pressing Esc to clear startup banner...",
                 flush=True,
@@ -669,7 +684,7 @@ def ensure_game_running(
       and returns True immediately without waiting on a loading screen.
     - Cold start: launches ``VRLAUNCHER_PATH`` if needed, waits for
       ``btn_launch_game.png`` (HSV saturation >= 80), clicks it, and waits up
-      to ``wait_timeout`` (90s) for in-game UI.
+      to ``wait_timeout`` (110s) for in-game UI.
     """
     check_stop()
     if is_game_running():
@@ -709,7 +724,7 @@ def ensure_game_running(
         check_stop()
         if is_game_running():
             focus_game_window()
-            return wait_for_in_game_ui(timeout=wait_timeout, poll_interval=2.0)
+            return wait_for_in_game_ui(timeout=wait_timeout, poll_interval=1.5)
 
         frame, origin_x, origin_y = vision.capture_screen()
         match = vision.match_template(

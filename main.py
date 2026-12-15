@@ -367,6 +367,63 @@ def _wait_for_gather(
     return None
 
 
+def _poll_tribe_card_buttons(
+    timeout: float = 1.8,
+    poll_interval: float = 0.3,
+) -> tuple[str, vision.MatchResult | None, vision.MatchResult | None]:
+    """Poll Tribe Mine card for ``recall`` vs ``gather`` up to ``timeout`` seconds.
+
+    Returns ``(decision, gather_match, recall_match)`` where ``decision`` is one
+    of ``"recall"``, ``"gather"``, or ``"none"``.
+    """
+    deadline = time.monotonic() + timeout
+    max_checks = max(1, int(timeout / poll_interval) + 1)
+    recall_available = vision.resolve_template_path("recall").is_file()
+
+    for attempt in range(max_checks):
+        actions.check_stop()
+        recall_match = vision.find_template("recall") if recall_available else None
+        gather_match = vision.find_template("gather")
+
+        recall_conf = recall_match.confidence if recall_match is not None else -1.0
+        recall_found = bool(recall_match is not None and recall_match.found)
+        gather_found = bool(gather_match.found and gather_match.center is not None)
+
+        if recall_found or (gather_found and recall_match is not None and recall_conf >= gather_match.confidence):
+            return "recall", gather_match, recall_match
+
+        if gather_found:
+            return "gather", gather_match, None
+
+        remaining = deadline - time.monotonic()
+        if attempt >= max_checks - 1 or remaining <= 0:
+            break
+        actions.interruptible_sleep(min(poll_interval, remaining))
+
+    return "none", None, None
+
+
+def _close_occupied_tribe_card(
+    session: BotSession,
+    message: str,
+) -> tuple[State, int, bool]:
+    """Lock Tribe Mine cooldown, press Esc cleanly, and return to ENV_CHECK."""
+    session.tribe_mine_occupied = True
+    session.last_tribe_mine_attempt = time.time()
+    session.is_tribe_mine_dispatch = False
+    actions.press_escape(post_delay=0.0)
+    actions.interruptible_sleep(0.7)
+    log(State.DISPATCH, message)
+    if config.TRIBE_MINE_MODE == "only":
+        sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
+        log(
+            State.DISPATCH,
+            f"TRIBE_MINE_MODE=only; sleeping {sleep_s:.1f}s before ENV_CHECK...",
+        )
+        actions.interruptible_sleep(sleep_s)
+    return State.ENV_CHECK, 0, False
+
+
 def _abort_tribe_dispatch(
     session: BotSession,
     message: str,
@@ -412,25 +469,44 @@ def handle_dispatch(
 
         actions.wait_if_loading_spinner()
         actions.check_stop()
-        gather_match = _wait_for_gather(timeout=2.5, poll_interval=0.3)
-        if gather_match is None or gather_match.center is None:
-            if is_tribe:
-                return _abort_tribe_dispatch(
+        if is_tribe:
+            decision, gather_match, _ = _poll_tribe_card_buttons(
+                timeout=1.8,
+                poll_interval=0.3,
+            )
+            if decision == "recall":
+                return _close_occupied_tribe_card(
                     session,
-                    "Tribe Mine already occupied (1 march limit) or unavailable; switching to normal nodes.",
-                    only_next_state=State.ENV_CHECK,
+                    "Recall button detected on Tribe Mine (march already gathering); "
+                    "closed card and transitioning to ENV_CHECK.",
+                )
+            if decision != "gather" or gather_match is None:
+                return _close_occupied_tribe_card(
+                    session,
+                    "Gather/Recall buttons not detected on Tribe Mine; "
+                    "closed card and transitioning to ENV_CHECK.",
                 )
 
             log(
                 State.DISPATCH,
-                "Resource node not spawned (btn_gather.png not found); "
-                "resetting via Inner City (Space) and restarting from ENV_CHECK.",
+                f"Gather button confirmed (conf={gather_match.confidence:.3f}, no Recall); "
+                "proceeding with departure.",
             )
-            actions.toggle_map(post_delay=0.0)
-            actions.interruptible_sleep(2.5)
-            return State.ENV_CHECK, 0, False
+            if not actions.click_template("gather", retries=1):
+                return _abort_dispatch("btn_gather.png not clickable."), 0, False
+        else:
+            gather_match = _wait_for_gather(timeout=2.5, poll_interval=0.3)
+            if gather_match is None or gather_match.center is None:
+                log(
+                    State.DISPATCH,
+                    "Resource node not spawned (btn_gather.png not found); "
+                    "resetting via Inner City (Space) and restarting from ENV_CHECK.",
+                )
+                actions.toggle_map(post_delay=0.0)
+                actions.interruptible_sleep(2.5)
+                return State.ENV_CHECK, 0, False
 
-        actions.human_click(gather_match.center[0], gather_match.center[1])
+            actions.human_click(gather_match.center[0], gather_match.center[1])
 
         actions.interruptible_sleep(random.uniform(0.8, 1.2))
 

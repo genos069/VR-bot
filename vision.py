@@ -49,7 +49,9 @@ def clear_template_cache() -> None:
 
 
 def resolve_template_path(template_name: str | Path) -> Path:
-    """Resolve a template filename relative to ``config.TEMPLATES_DIR``."""
+    """Resolve a template key or filename relative to ``config.TEMPLATES_DIR``."""
+    if not isinstance(template_name, Path):
+        template_name = config.TEMPLATES.get(str(template_name), str(template_name))
     path = Path(template_name)
     if path.is_absolute():
         return path
@@ -60,7 +62,8 @@ def get_threshold(template_name: str, override: float | None = None) -> float:
     """Return the matching confidence threshold for a template."""
     if override is not None:
         return override
-    filename = Path(template_name).name
+    mapped = config.TEMPLATES.get(template_name, template_name)
+    filename = Path(mapped).name
     if filename in config.TEMPLATE_THRESHOLDS:
         return config.TEMPLATE_THRESHOLDS[filename]
     if filename.startswith("btn_close_ad") and filename.endswith(".png"):
@@ -139,6 +142,12 @@ def capture_region(region: tuple[int, int, int, int] | dict[str, int]) -> np.nda
             "height": int(height),
         }
     frame, _, _ = capture_screen(region=region_dict)
+    return frame
+
+
+def capture_full_screen(monitor_index: int = config.MONITOR_INDEX) -> np.ndarray:
+    """Capture the full configured monitor and return its BGR numpy array."""
+    frame, _, _ = capture_screen(region=None, monitor_index=monitor_index)
     return frame
 
 
