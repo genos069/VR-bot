@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import argparse
 
+from dotenv import load_dotenv
+
 import account_switcher
 import actions
 import config
 import main
 import vision
+
+load_dotenv(config.BASE_DIR / ".env")
+MAX_CAPTCHA_COUNT: int = account_switcher._load_int_env("MAX_CAPTCHA_COUNT", 3)
 
 
 def run_farm_until_busy(dry_run: bool = False, sleep_limit: int = 3) -> str:
@@ -104,9 +109,9 @@ def _status_leaves_on_switch_screen(status: str) -> bool:
     Verified against ``account_switcher.py``:
     - ``'switched'``: reloads into main game HUD -> ``False``.
     - ``'already_logged_in'``: clicks ``confirm_blue`` back to SWITCH ACCOUNT -> ``True``.
-    - ``'bad_email'`` / ``'bad_password'`` / ``'id_not_found'`` / ``'login_timeout'``:
-      backtracks via ``back_arrow`` (up to 2x) / ``Esc``, leaving the webview or
-      SWITCH ACCOUNT screen open rather than the main HUD -> ``True``.
+    - ``'bad_email'`` / ``'bad_password'`` / ``'id_not_found'`` / ``'login_timeout'`` /
+      ``'captcha_skipped'``: backtracks via ``back_arrow`` (up to 2x) / ``Esc``, leaving
+      the webview or SWITCH ACCOUNT screen open rather than the main HUD -> ``True``.
     """
     return status in (
         "already_logged_in",
@@ -114,6 +119,7 @@ def _status_leaves_on_switch_screen(status: str) -> bool:
         "bad_password",
         "id_not_found",
         "login_timeout",
+        "captcha_skipped",
     )
 
 
@@ -128,12 +134,21 @@ def run_multi_account(args: argparse.Namespace) -> None:
     actions.register_kill_switch()
 
     initial_farm_ran = False
+    captcha_count = 0
+    max_captcha_count = account_switcher._load_int_env(
+        "MAX_CAPTCHA_COUNT", MAX_CAPTCHA_COUNT
+    )
     farmed_ids: list[str] = []
     already_logged_in_ids: list[str] = []
     failed_ids: list[tuple[str, str]] = []
     on_switch_screen = False
     round_num = 1
     limit = max(1, int(args.sleep_limit))
+
+    def _on_captcha_detected() -> int:
+        nonlocal captcha_count
+        captcha_count += 1
+        return captcha_count
 
     try:
         if not args.test_switch_only and not args.switch_first:
@@ -174,6 +189,7 @@ def run_multi_account(args: argparse.Namespace) -> None:
                 status = account_switcher.switch_to_account(
                     entry,
                     already_on_switch_screen=on_switch_screen,
+                    on_captcha_detected=_on_captcha_detected,
                 )
                 on_switch_screen = _status_leaves_on_switch_screen(status)
 
@@ -193,6 +209,25 @@ def run_multi_account(args: argparse.Namespace) -> None:
                         flush=True,
                     )
                     continue
+
+                if status == "captcha_skipped":
+                    failed_ids.append((entry.id, status))
+                    print(
+                        f"[MULTI] [WARNING] [Account {idx}/{total} | ID={entry.id}] "
+                        f"hCaptcha not cleared within wait window ({captcha_count}/{max_captcha_count}); "
+                        "skipping to next CSV row.",
+                        flush=True,
+                    )
+                    continue
+
+                if status == "captcha_blocked":
+                    failed_ids.append((entry.id, status))
+                    print(
+                        f"[MULTI] [ERROR] Bot-checker appeared {captcha_count} time(s) "
+                        f"(exceeds MAX_CAPTCHA_COUNT={max_captcha_count}); halting bot cleanly.",
+                        flush=True,
+                    )
+                    return
 
                 if status == "failed":
                     failed_ids.append((entry.id, status))
@@ -269,14 +304,14 @@ def run_multi_account(args: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         print("[MULTI] KeyboardInterrupt received.", flush=True)
     finally:
-        if not args.loop:
-            print(
-                f"[MULTI] Summary: initial_farm_ran={initial_farm_ran}, "
-                f"farmed_ids={farmed_ids}, "
-                f"already_logged_in_ids={already_logged_in_ids}, "
-                f"failed_ids={failed_ids}",
-                flush=True,
-            )
+        print(
+            f"[MULTI] Summary: initial_farm_ran={initial_farm_ran}, "
+            f"farmed_ids={farmed_ids}, "
+            f"already_logged_in_ids={already_logged_in_ids}, "
+            f"failed_ids={failed_ids}, "
+            f"captcha_count={captcha_count}",
+            flush=True,
+        )
         actions.unregister_kill_switch()
         print("[MULTI] Multi-account orchestrator exited cleanly.", flush=True)
 

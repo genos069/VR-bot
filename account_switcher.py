@@ -7,20 +7,30 @@ import csv
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
+import random
 import re
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+
+try:
+    import winsound
+except ImportError:  # pragma: no cover - non-Windows fallback
+    winsound = None  # type: ignore[assignment]
 
 import cv2
+from dotenv import load_dotenv
 import numpy as np
 import pydirectinput
 
 import actions
 import config
 import vision
+
+load_dotenv(config.BASE_DIR / ".env")
 
 
 SWITCHER_TEMPLATES_DIR: Path = config.TEMPLATES_DIR / "switcher"
@@ -45,10 +55,51 @@ SWITCHER_TEMPLATE_THRESHOLDS: dict[str, float] = {
     key: 0.82 for key in SWITCHER_TEMPLATES
 }
 
+def _load_float_env(name: str, default: float) -> float:
+    """Load a non-negative float from environment, falling back with a warning."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return max(0.0, float(default))
+    try:
+        return max(0.0, float(raw.strip()))
+    except ValueError:
+        print(
+            f"[SWITCHER] Invalid float for {name}={raw.strip()!r}; using default {default}.",
+            flush=True,
+        )
+        return max(0.0, float(default))
+
+
+def _load_int_env(name: str, default: int) -> int:
+    """Load a non-negative int from environment, falling back with a warning."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return max(0, int(default))
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        print(
+            f"[SWITCHER] Invalid int for {name}={raw.strip()!r}; using default {default}.",
+            flush=True,
+        )
+        return max(0, int(default))
+
+
 # Top-left profile avatar click coordinates (1920x1080); never template-matched
 # because each account uses a different avatar portrait.
 PROFILE_AVATAR_POS: tuple[int, int] = (117,84)
 EMAIL_ABOVE_PASS_OFFSET: int = 118
+CAPTCHA_WAIT_SECONDS: float = _load_float_env("CAPTCHA_WAIT_SECONDS", 4.0)
+MAX_CAPTCHA_COUNT: int = _load_int_env("MAX_CAPTCHA_COUNT", 3)
+
+_standalone_captcha_count: int = 0
+
+
+def _increment_standalone_captcha_count() -> int:
+    """Increment and return fallback counter used when no callback is provided."""
+    global _standalone_captcha_count
+    _standalone_captcha_count += 1
+    return _standalone_captcha_count
 
 _CF_UNICODETEXT = 13
 _GMEM_MOVEABLE = 0x0002
@@ -275,6 +326,129 @@ def _ocr_screen() -> tuple[list[tuple[Any, str, float]], np.ndarray]:
     return parsed, frame
 
 
+def _is_captcha_visible(frame: np.ndarray | None = None) -> bool:
+    """Return True if RapidOCR detects an hCaptcha challenge on screen.
+
+    Never clicks, dismisses, or interacts with the challenge.
+    """
+    target_frame = vision.capture_full_screen() if frame is None else frame
+    ocr_engine = vision._get_ocr_engine()
+    results, _ = ocr_engine(target_frame)
+    if not results:
+        return False
+    for item in results:
+        if len(item) >= 2 and item[1]:
+            lowered = str(item[1]).lower()
+            if "i am human" in lowered or "hcaptcha" in lowered:
+                return True
+    return False
+
+
+def _find_captcha_ocr_line(
+    ocr_items: list[tuple[Any, str, float]],
+) -> str | None:
+    """Return the first OCR line matching hCaptcha markers, or ``None``."""
+    for _, text, _ in ocr_items:
+        lowered = text.lower()
+        if "i am human" in lowered or "hcaptcha" in lowered:
+            return text.strip()
+    return None
+
+
+def _handle_captcha_detected(
+    target_id: str,
+    *,
+    frame: np.ndarray | None = None,
+    matched_line: str | None = None,
+    on_captcha_detected: Callable[[], int] | None = None,
+) -> str:
+    """Handle one hCaptcha challenge event without solving, clicking, or retrying it.
+
+    Returns ``'cleared'`` (user cleared within ``CAPTCHA_WAIT_SECONDS``),
+    ``'captcha_skipped'`` (timed out and backtracked cleanly to a non-captcha screen),
+    ``'captcha_blocked'`` (count exceeded ``MAX_CAPTCHA_COUNT``), or
+    ``'failed'`` (timed out and could not confirm a clean known screen).
+    """
+    count = (
+        on_captcha_detected()
+        if on_captcha_detected is not None
+        else _increment_standalone_captcha_count()
+    )
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    label = matched_line if matched_line else "hCaptcha"
+
+    try:
+        os.makedirs("logs", exist_ok=True)
+        capture = vision.capture_full_screen() if frame is None else frame
+        cv2.imwrite("logs/switcher_captcha.png", capture)
+    except Exception as exc:
+        print(
+            f"[SWITCHER] Failed to save logs/switcher_captcha.png: {exc}",
+            flush=True,
+        )
+
+    print(
+        f"[SWITCHER] [{timestamp}] Captcha OCR match={label!r} "
+        f"(count={count}/{MAX_CAPTCHA_COUNT}, saved logs/switcher_captcha.png).",
+        flush=True,
+    )
+
+    if count > MAX_CAPTCHA_COUNT:
+        print(
+            f"[SWITCHER] Bot-checker appeared {count} time(s) "
+            f"(exceeds MAX_CAPTCHA_COUNT={MAX_CAPTCHA_COUNT}); halting bot.",
+            flush=True,
+        )
+        return "captcha_blocked"
+
+    try:
+        if winsound is not None:
+            winsound.Beep(880, 300)
+    except Exception:
+        pass
+
+    print(
+        f"[SWITCHER] Bot-checker ({count}/{MAX_CAPTCHA_COUNT}) detected for ID={target_id}; "
+        f"waiting up to {CAPTCHA_WAIT_SECONDS:.1f}s for manual clearance...",
+        flush=True,
+    )
+
+    start_wait = time.monotonic()
+    deadline = start_wait + max(0.0, CAPTCHA_WAIT_SECONDS)
+    while time.monotonic() < deadline:
+        actions.check_stop()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        actions.interruptible_sleep(min(0.5, remaining))
+        actions.check_stop()
+        if not _is_captcha_visible():
+            elapsed = time.monotonic() - start_wait
+            actions.interruptible_sleep(random.uniform(0.6, 0.8))
+            print(
+                f"[SWITCHER] Bot-checker ({count}/{MAX_CAPTCHA_COUNT}) cleared for "
+                f"ID={target_id} after {elapsed:.1f}s; resuming.",
+                flush=True,
+            )
+            return "cleared"
+
+    screen = _backtrack_to_known_screen()
+    if screen != "unknown":
+        print(
+            f"[SWITCHER] Bot-checker ({count}/{MAX_CAPTCHA_COUNT}) not cleared for "
+            f"ID={target_id}; backtracked to '{screen}' and skipping account.",
+            flush=True,
+        )
+        return "captcha_skipped"
+
+    print(
+        f"[SWITCHER] Bot-checker ({count}/{MAX_CAPTCHA_COUNT}) not cleared for "
+        f"ID={target_id} and backtrack could not reach a clean screen; returning 'failed'.",
+        flush=True,
+    )
+    return "failed"
+
+
 def _ensure_eye_open() -> tuple[int, int] | None:
     """Ensure the password visibility eye toggle is OPEN; return eye center if found."""
     eye_open = _find_switcher_template("eye_open")
@@ -359,18 +533,23 @@ def _detect_known_screen() -> str | None:
 
 
 def _backtrack_to_known_screen() -> str:
-    """Click ``back_arrow`` up to 2 times, returning known screen reached or ``'unknown'``."""
-    for _ in range(2):
-        actions.check_stop()
-        if not _click_switcher_template("back_arrow", timeout=1.2, post_delay=0.5):
-            break
-        actions.interruptible_sleep(0.3)
-        detected = _detect_known_screen()
-        if detected in ("use_another_igg", "igg_account"):
-            return detected
+    """Click ``back_arrow`` up to 2 times, verifying no hCaptcha remains."""
+    with _suspend_spinner_guard():
+        for _ in range(2):
+            actions.check_stop()
+            if not _click_switcher_template("back_arrow", timeout=1.2, post_delay=0.5):
+                break
+            actions.interruptible_sleep(0.3)
+            if _is_captcha_visible():
+                continue
+            detected = _detect_known_screen()
+            if detected in ("use_another_igg", "igg_account"):
+                return detected
 
-    detected = _detect_known_screen()
-    return detected if detected is not None else "unknown"
+        if _is_captcha_visible():
+            return "unknown"
+        detected = _detect_known_screen()
+        return detected if detected is not None else "unknown"
 
 
 def _exit_webview_on_error() -> None:
@@ -457,7 +636,11 @@ def _step_wait_login_form(
     return False
 
 
-def _step_submit_credentials(target: AccountEntry) -> str:
+def _step_submit_credentials(
+    target: AccountEntry,
+    *,
+    on_captcha_detected: Callable[[], int] | None = None,
+) -> str:
     """Step C: Paste credentials, handle up to 2 attempts per field, return ``'continue'`` or error."""
     coords = _compute_login_field_coords()
     if coords is None:
@@ -499,25 +682,38 @@ def _step_submit_credentials(target: AccountEntry) -> str:
             if _click_switcher_template("continue", timeout=0.0, post_delay=(1.0, 1.5)):
                 return "continue"
 
-            ocr_items, _ = _ocr_screen()
+            ocr_items, frame = _ocr_screen()
             combined_text = " ".join(text for _, text, _ in ocr_items).lower()
+
+            if _is_captcha_visible(frame):
+                outcome = _handle_captcha_detected(
+                    target.id,
+                    frame=frame,
+                    matched_line=_find_captcha_ocr_line(ocr_items),
+                    on_captcha_detected=on_captcha_detected,
+                )
+                if outcome == "cleared":
+                    return "continue"
+                return outcome
+
+            if "select igg id" in combined_text or "create new igg id" in combined_text:
+                print(
+                    f"[SWITCHER] Detected 'Select IGG ID' screen for ID={target.id}; transitioning to Step D.",
+                    flush=True,
+                )
+                return "continue"
+
             cancel_match = _find_switcher_template("popup_cancel")
 
             if "not registered" in combined_text or cancel_match.found:
-                # NEVER click Confirm on "not registered"; always click popup_cancel.
+                # NEVER click Confirm on "not registered"; always click popup_cancel
+                # and return bad_email immediately on attempt 1.
                 _click_switcher_template("popup_cancel", timeout=1.5, post_delay=0.4)
-                if email_attempts < 2:
-                    email_attempts += 1
-                    print(
-                        f"[SWITCHER] Unregistered email popup for ID={target.id}; "
-                        f"retrying cached email coords {cached_email_pos} (attempt {email_attempts}/2)...",
-                        flush=True,
-                    )
-                    _replace_focused_field(
-                        target.email, cached_email_pos[0], cached_email_pos[1]
-                    )
-                    retry_cycle = True
-                    break
+                print(
+                    f"[SWITCHER] Unregistered email popup for ID={target.id}; "
+                    "backtracking and returning 'bad_email' immediately.",
+                    flush=True,
+                )
                 _backtrack_to_known_screen()
                 return "bad_email"
 
@@ -584,13 +780,29 @@ def _step_submit_credentials(target: AccountEntry) -> str:
             return "failed"
 
 
-def _step_select_igg_id(target_id: str, max_scrolls: int = 8) -> str:
+def _step_select_igg_id(
+    target_id: str,
+    max_scrolls: int = 8,
+    *,
+    on_captcha_detected: Callable[[], int] | None = None,
+) -> str:
     """Step D: Scan 'Select IGG ID' rows via RapidOCR and click exact ``target_id``."""
     wait_deadline = time.monotonic() + 12.0
     while time.monotonic() < wait_deadline:
         actions.check_stop()
         actions.wait_if_loading_spinner()
-        ocr_items, _ = _ocr_screen()
+        ocr_items, frame = _ocr_screen()
+        if _is_captcha_visible(frame):
+            outcome = _handle_captcha_detected(
+                target_id,
+                frame=frame,
+                matched_line=_find_captcha_ocr_line(ocr_items),
+                on_captcha_detected=on_captcha_detected,
+            )
+            if outcome != "cleared":
+                return outcome
+            wait_deadline = max(wait_deadline, time.monotonic() + 8.0)
+            continue
         joined = " ".join(text for _, text, _ in ocr_items).lower()
         if "select igg" in joined or any(
             target_id in _DIGITS_RE.findall(text) for _, text, _ in ocr_items
@@ -598,11 +810,25 @@ def _step_select_igg_id(target_id: str, max_scrolls: int = 8) -> str:
             break
         actions.interruptible_sleep(0.5)
 
+    # Settle wait after Select IGG ID loads so layout and any delayed captcha render.
+    actions.interruptible_sleep(random.uniform(0.6, 0.8))
+
     for _ in range(max_scrolls):
         actions.check_stop()
         actions.wait_if_loading_spinner()
-        ocr_items, _ = _ocr_screen()
+        ocr_items, frame = _ocr_screen()
+        if _is_captcha_visible(frame):
+            outcome = _handle_captcha_detected(
+                target_id,
+                frame=frame,
+                matched_line=_find_captcha_ocr_line(ocr_items),
+                on_captcha_detected=on_captcha_detected,
+            )
+            if outcome != "cleared":
+                return outcome
+            ocr_items, frame = _ocr_screen()
 
+        matched_pos: tuple[int, int] | None = None
         for box, text, _ in ocr_items:
             lowered = text.lower()
             if "create" in lowered or "new igg" in lowered:
@@ -610,12 +836,25 @@ def _step_select_igg_id(target_id: str, max_scrolls: int = 8) -> str:
             if target_id in _DIGITS_RE.findall(text):
                 cx = int(round(sum(pt[0] for pt in box) / len(box)))
                 cy = int(round(sum(pt[1] for pt in box) / len(box)))
-                print(
-                    f"[SWITCHER] Matched IGG ID {target_id} at ({cx}, {cy}); selecting...",
-                    flush=True,
+                matched_pos = (cx, cy)
+                break
+
+        if matched_pos is not None:
+            if _is_captcha_visible():
+                outcome = _handle_captcha_detected(
+                    target_id,
+                    on_captcha_detected=on_captcha_detected,
                 )
-                actions.human_click(cx, cy, post_delay=(0.8, 1.2))
-                return "selected"
+                if outcome != "cleared":
+                    return outcome
+                continue
+            cx, cy = matched_pos
+            print(
+                f"[SWITCHER] Matched IGG ID {target_id} at ({cx}, {cy}); selecting...",
+                flush=True,
+            )
+            actions.human_click(cx, cy, post_delay=(0.8, 1.2))
+            return "selected"
 
         before_hash = hashlib.sha256(
             "|".join(text.strip() for _, text, _ in ocr_items).encode("utf-8")
@@ -694,11 +933,13 @@ def switch_to_account(
     target: AccountEntry,
     *,
     already_on_switch_screen: bool = False,
+    on_captcha_detected: Callable[[], int] | None = None,
 ) -> str:
     """Execute Steps A-E to switch to ``target``.
 
     Returns one of: ``'switched'``, ``'already_logged_in'``, ``'bad_email'``,
-    ``'bad_password'``, ``'id_not_found'``, ``'login_timeout'``, or ``'failed'``.
+    ``'bad_password'``, ``'id_not_found'``, ``'login_timeout'``,
+    ``'captcha_skipped'``, ``'captcha_blocked'``, or ``'failed'``.
     """
     actions.check_stop()
     with _suspend_spinner_guard():
@@ -738,11 +979,17 @@ def switch_to_account(
             ):
                 return "failed"
 
-        cred_status = _step_submit_credentials(target)
+        cred_status = _step_submit_credentials(
+            target,
+            on_captcha_detected=on_captcha_detected,
+        )
         if cred_status != "continue":
             return cred_status
 
-        id_status = _step_select_igg_id(target.id)
+        id_status = _step_select_igg_id(
+            target.id,
+            on_captcha_detected=on_captcha_detected,
+        )
         if id_status != "selected":
             return id_status
 
