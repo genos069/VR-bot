@@ -1,5 +1,6 @@
 # Environment & secrets
 .env
+accounts.csv
 
 # Python / virtualenv
 .venv/
