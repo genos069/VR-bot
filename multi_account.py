@@ -104,11 +104,17 @@ def _status_leaves_on_switch_screen(status: str) -> bool:
     Verified against ``account_switcher.py``:
     - ``'switched'``: reloads into main game HUD -> ``False``.
     - ``'already_logged_in'``: clicks ``confirm_blue`` back to SWITCH ACCOUNT -> ``True``.
-    - ``'bad_email'`` / ``'bad_password'`` / ``'id_not_found'``: calls
-      ``_exit_webview_on_error()`` (up to 2x ``back_arrow`` or ``Esc``), leaving
-      the SWITCH ACCOUNT / webview screen open rather than the main HUD -> ``True``.
+    - ``'bad_email'`` / ``'bad_password'`` / ``'id_not_found'`` / ``'login_timeout'``:
+      backtracks via ``back_arrow`` (up to 2x) / ``Esc``, leaving the webview or
+      SWITCH ACCOUNT screen open rather than the main HUD -> ``True``.
     """
-    return status in ("already_logged_in", "bad_email", "bad_password", "id_not_found")
+    return status in (
+        "already_logged_in",
+        "bad_email",
+        "bad_password",
+        "id_not_found",
+        "login_timeout",
+    )
 
 
 def run_multi_account(args: argparse.Namespace) -> None:
@@ -179,10 +185,11 @@ def run_multi_account(args: argparse.Namespace) -> None:
                     )
                     continue
 
-                if status in ("bad_email", "bad_password", "id_not_found"):
+                if status in ("bad_email", "bad_password", "id_not_found", "login_timeout"):
                     failed_ids.append((entry.id, status))
                     print(
-                        f"[MULTI] [Account {idx}/{total} | ID={entry.id}] Switch skipped ({status}); advancing to next CSV row.",
+                        f"[MULTI] [WARNING] [Account {idx}/{total} | ID={entry.id}] "
+                        f"Switch skipped ({status}); advancing to next CSV row.",
                         flush=True,
                     )
                     continue

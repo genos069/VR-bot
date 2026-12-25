@@ -338,6 +338,41 @@ def _compute_login_field_coords() -> tuple[tuple[int, int], tuple[int, int], tup
     return (field_x, email_y), (field_x, pass_y), (lx, ly)
 
 
+def _refresh_pass_pos(fallback: tuple[int, int]) -> tuple[int, int]:
+    """Re-detect eye icon vertical position to handle shifted password fields."""
+    eye_center = _find_eye_center(timeout=1.5)
+    if eye_center is None:
+        return fallback
+    field_x = max(800, min(900, eye_center[0] - 616))
+    return (field_x, eye_center[1])
+
+
+def _detect_known_screen() -> str | None:
+    """Return the currently visible known switcher screen key, or ``None``."""
+    if _find_switcher_template("use_another_igg").found:
+        return "use_another_igg"
+    if _find_switcher_template("igg_account").found:
+        return "igg_account"
+    if _find_switcher_template("login").found:
+        return "login"
+    return None
+
+
+def _backtrack_to_known_screen() -> str:
+    """Click ``back_arrow`` up to 2 times, returning known screen reached or ``'unknown'``."""
+    for _ in range(2):
+        actions.check_stop()
+        if not _click_switcher_template("back_arrow", timeout=1.2, post_delay=0.5):
+            break
+        actions.interruptible_sleep(0.3)
+        detected = _detect_known_screen()
+        if detected in ("use_another_igg", "igg_account"):
+            return detected
+
+    detected = _detect_known_screen()
+    return detected if detected is not None else "unknown"
+
+
 def _exit_webview_on_error() -> None:
     """Close IGG login / selection webview cleanly via back_arrow (up to 2x) or Esc."""
     if _click_switcher_template("back_arrow", timeout=1.5, post_delay=0.5):
@@ -431,12 +466,13 @@ def _step_submit_credentials(target: AccountEntry) -> str:
         return "failed"
 
     email_pos, pass_pos, login_pos = coords
+    cached_email_pos = email_pos
     print(
         f"[SWITCHER] Step C field coords for ID={target.id}: "
-        f"email={email_pos}, pass={pass_pos} (password=***).",
+        f"email={cached_email_pos}, pass={pass_pos} (password=***).",
         flush=True,
     )
-    _replace_focused_field(target.email, email_pos[0], email_pos[1])
+    _replace_focused_field(target.email, cached_email_pos[0], cached_email_pos[1])
 
     _ensure_eye_open()
     print(
@@ -474,18 +510,44 @@ def _step_submit_credentials(target: AccountEntry) -> str:
                     email_attempts += 1
                     print(
                         f"[SWITCHER] Unregistered email popup for ID={target.id}; "
-                        f"retrying email paste at {email_pos} (attempt {email_attempts}/2)...",
+                        f"retrying cached email coords {cached_email_pos} (attempt {email_attempts}/2)...",
                         flush=True,
                     )
-                    _replace_focused_field(target.email, email_pos[0], email_pos[1])
+                    _replace_focused_field(
+                        target.email, cached_email_pos[0], cached_email_pos[1]
+                    )
                     retry_cycle = True
                     break
-                _exit_webview_on_error()
+                _backtrack_to_known_screen()
+                return "bad_email"
+
+            if "enter valid email" in combined_text or "valid email address" in combined_text:
+                if email_attempts < 2:
+                    email_attempts += 1
+                    print(
+                        f"[SWITCHER] Inline invalid email error for ID={target.id}; "
+                        f"retrying cached email coords {cached_email_pos} (attempt {email_attempts}/2)...",
+                        flush=True,
+                    )
+                    _replace_focused_field(
+                        target.email, cached_email_pos[0], cached_email_pos[1]
+                    )
+                    pass_pos = _refresh_pass_pos(pass_pos)
+                    _ensure_eye_open()
+                    print(
+                        f"[SWITCHER] Re-entering password (***) at {pass_pos} for ID={target.id}...",
+                        flush=True,
+                    )
+                    _replace_focused_field(target.password, pass_pos[0], pass_pos[1])
+                    retry_cycle = True
+                    break
+                _backtrack_to_known_screen()
                 return "bad_email"
 
             if "password error" in combined_text:
                 if password_attempts < 2:
                     password_attempts += 1
+                    pass_pos = _refresh_pass_pos(pass_pos)
                     print(
                         f"[SWITCHER] Password error for ID={target.id}; "
                         f"retrying password paste (***) at {pass_pos} (attempt {password_attempts}/2)...",
@@ -495,7 +557,7 @@ def _step_submit_credentials(target: AccountEntry) -> str:
                     _replace_focused_field(target.password, pass_pos[0], pass_pos[1])
                     retry_cycle = True
                     break
-                _exit_webview_on_error()
+                _backtrack_to_known_screen()
                 return "bad_password"
 
             actions.interruptible_sleep(0.5)
@@ -504,6 +566,20 @@ def _step_submit_credentials(target: AccountEntry) -> str:
             _save_error_screenshot(
                 f"Step C login timed out after submit for ID={target.id}"
             )
+            if _find_switcher_template("login").found:
+                screen = _backtrack_to_known_screen()
+                if screen == "unknown":
+                    print(
+                        f"[SWITCHER] Step C timeout backtrack hit unknown screen for ID={target.id}; returning 'failed'.",
+                        flush=True,
+                    )
+                    return "failed"
+                print(
+                    f"[SWITCHER] Step C timeout on visible login form for ID={target.id}; "
+                    f"backtracked to '{screen}', returning 'login_timeout'.",
+                    flush=True,
+                )
+                return "login_timeout"
             _exit_webview_on_error()
             return "failed"
 
@@ -622,18 +698,45 @@ def switch_to_account(
     """Execute Steps A-E to switch to ``target``.
 
     Returns one of: ``'switched'``, ``'already_logged_in'``, ``'bad_email'``,
-    ``'bad_password'``, ``'id_not_found'``, or ``'failed'``.
+    ``'bad_password'``, ``'id_not_found'``, ``'login_timeout'``, or ``'failed'``.
     """
     actions.check_stop()
     with _suspend_spinner_guard():
-        if not _step_open_igg_webview(already_on_switch_screen=already_on_switch_screen):
-            return "failed"
+        if _find_switcher_template("login").found:
+            print(
+                "[SWITCHER] Auto-detected active login form; jumping straight to Step C.",
+                flush=True,
+            )
+        elif _find_switcher_template("use_another_igg").found:
+            print(
+                "[SWITCHER] Auto-detected 'Use another IGG Account'; jumping straight to Step B.",
+                flush=True,
+            )
+            if not _step_wait_login_form(
+                timeout=20.0,
+                already_on_switch_screen=True,
+            ):
+                return "failed"
+        elif _find_switcher_template("igg_account").found:
+            print(
+                "[SWITCHER] Auto-detected 'IGG Account' on SWITCH ACCOUNT screen; clicking and running Step B.",
+                flush=True,
+            )
+            _click_switcher_template("igg_account", timeout=1.5, post_delay=(0.6, 1.0))
+            if not _step_wait_login_form(
+                timeout=20.0,
+                already_on_switch_screen=True,
+            ):
+                return "failed"
+        else:
+            if not _step_open_igg_webview(already_on_switch_screen=already_on_switch_screen):
+                return "failed"
 
-        if not _step_wait_login_form(
-            timeout=20.0,
-            already_on_switch_screen=already_on_switch_screen,
-        ):
-            return "failed"
+            if not _step_wait_login_form(
+                timeout=20.0,
+                already_on_switch_screen=already_on_switch_screen,
+            ):
+                return "failed"
 
         cred_status = _step_submit_credentials(target)
         if cred_status != "continue":
