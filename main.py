@@ -12,8 +12,11 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+import os
 import random
 import time
+
+import cv2
 
 import actions
 import config
@@ -145,10 +148,8 @@ def handle_check_queue(session: BotSession | None = None) -> tuple[State, str | 
                 log(State.CHECK_QUEUE, f"All marches busy (fallback). Sleeping {sleep_s:.1f}s...")
                 actions.interruptible_sleep(sleep_s)
                 return State.ENV_CHECK, None
-            session.tribe_mine_occupied = False
         except (FileNotFoundError, ValueError) as exc:
             log(State.CHECK_QUEUE, f"Debug: OCR unreadable and fallback skipped ({exc}).")
-            session.tribe_mine_occupied = False
 
     if config.TRIBE_MINE_MODE != "off":
         now = time.time()
@@ -177,15 +178,6 @@ def handle_check_queue(session: BotSession | None = None) -> tuple[State, str | 
                 f"No active/allowed Tribe Mine found; next recheck in "
                 f"{config.TRIBE_MINE_RECHECK_SECONDS:.0f}s.",
             )
-
-        if config.TRIBE_MINE_MODE == "only":
-            sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
-            log(
-                State.CHECK_QUEUE,
-                f"TRIBE_MINE_MODE=only and Tribe Mine unavailable; sleeping {sleep_s:.1f}s...",
-            )
-            actions.interruptible_sleep(sleep_s)
-            return State.ENV_CHECK, None
 
     return State.SEARCH, None
 
@@ -403,6 +395,30 @@ def _poll_tribe_card_buttons(
     return "none", None, None
 
 
+def _wait_for_dispatch_troops(
+    timeout: float = 3.5,
+    poll_interval: float = 0.25,
+) -> tuple[vision.MatchResult | None, float, float]:
+    """Poll ``dispatch_troops`` down to ``threshold=0.0`` and check against ``0.78``."""
+    target_thresh = vision.get_threshold("btn_dispatch_troops.png")
+    deadline = time.time() + timeout
+    best_conf = 0.0
+
+    while True:
+        actions.check_stop()
+        match = vision.find_template("dispatch_troops", threshold=0.0)
+        if match is not None:
+            best_conf = max(best_conf, float(match.confidence))
+            if match.confidence >= target_thresh:
+                return match, best_conf, target_thresh
+
+        if time.time() >= deadline:
+            break
+        actions.interruptible_sleep(poll_interval)
+
+    return None, best_conf, target_thresh
+
+
 def _close_occupied_tribe_card(
     session: BotSession,
     message: str,
@@ -414,35 +430,7 @@ def _close_occupied_tribe_card(
     actions.press_escape(post_delay=0.0)
     actions.interruptible_sleep(0.7)
     log(State.DISPATCH, message)
-    if config.TRIBE_MINE_MODE == "only":
-        sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
-        log(
-            State.DISPATCH,
-            f"TRIBE_MINE_MODE=only; sleeping {sleep_s:.1f}s before ENV_CHECK...",
-        )
-        actions.interruptible_sleep(sleep_s)
     return State.ENV_CHECK, 0, False
-
-
-def _abort_tribe_dispatch(
-    session: BotSession,
-    message: str,
-    *,
-    only_next_state: State,
-) -> tuple[State, int, bool]:
-    """Handle unavailable/full Tribe Mine by locking it and falling back cleanly."""
-    session.tribe_mine_occupied = True
-    session.is_tribe_mine_dispatch = False
-    log(State.DISPATCH, message)
-    if config.TRIBE_MINE_MODE == "only":
-        sleep_s = random.uniform(config.QUEUE_CHECK_MIN, config.QUEUE_CHECK_MAX)
-        log(
-            State.DISPATCH,
-            f"TRIBE_MINE_MODE=only; sleeping {sleep_s:.1f}s before {only_next_state.value}...",
-        )
-        actions.interruptible_sleep(sleep_s)
-        return only_next_state, 0, False
-    return State.SEARCH, 0, False
 
 
 def handle_dispatch(
@@ -494,6 +482,39 @@ def handle_dispatch(
             )
             if not actions.click_template("gather", retries=1):
                 return _abort_dispatch("btn_gather.png not clickable."), 0, False
+
+            actions.interruptible_sleep(0.8)
+            if vision.find_template("gather").found:
+                actions.click_template("gather", retries=0)
+                actions.interruptible_sleep(0.8)
+
+            actions.wait_if_loading_spinner()
+            actions.check_stop()
+            dt_match, best_conf, target_thresh = _wait_for_dispatch_troops()
+            if dt_match is not None and dt_match.center is not None:
+                log(
+                    State.DISPATCH,
+                    f"'Dispatch Troops' matched (conf={dt_match.confidence:.3f}, "
+                    f"thresh={target_thresh:.2f}); clicking...",
+                )
+                dt_width = int(dt_match.bbox[2]) if dt_match.bbox is not None else 218
+                actions.human_click(*dt_match.center, target_width=dt_width)
+                actions.interruptible_sleep(random.uniform(0.8, 1.2))
+            else:
+                os.makedirs("logs", exist_ok=True)
+                cv2.imwrite("logs/tribe_dispatch_miss.png", vision.capture_full_screen())
+                log(
+                    State.DISPATCH,
+                    f"'Dispatch Troops' missed after 3.5s (best_conf={best_conf:.3f}, "
+                    f"thresh={target_thresh:.2f}, saved logs/tribe_dispatch_miss.png).",
+                )
+                actions.press_key("esc", post_delay=0.6)
+                if not vision.template_exists("btn_search_icon.png"):
+                    actions.press_key("esc", post_delay=0.6)
+                session.tribe_mine_occupied = True
+                session.last_tribe_mine_attempt = time.time()
+                session.is_tribe_mine_dispatch = False
+                return State.ENV_CHECK, 0, False
         else:
             gather_match = _wait_for_gather(timeout=2.5, poll_interval=0.3)
             if gather_match is None or gather_match.center is None:
@@ -507,23 +528,7 @@ def handle_dispatch(
                 return State.ENV_CHECK, 0, False
 
             actions.human_click(gather_match.center[0], gather_match.center[1])
-
-        actions.interruptible_sleep(random.uniform(0.8, 1.2))
-
-        if is_tribe:
-            if actions.click_template("dispatch_troops"):
-                log(
-                    State.DISPATCH,
-                    "Clicked 'Dispatch Troops' on Tribe Mine Reinforcements screen.",
-                )
-                actions.interruptible_sleep(random.uniform(0.8, 1.2))
-            else:
-                actions.press_key("esc", post_delay=0.6)
-                return _abort_tribe_dispatch(
-                    session,
-                    "Tribe Mine Reinforcements unavailable or full; switching to normal nodes.",
-                    only_next_state=State.CHECK_QUEUE,
-                )
+            actions.interruptible_sleep(random.uniform(0.8, 1.2))
 
         if not actions.click_template("create", retries=2):
             updated_failures = create_failures + 1

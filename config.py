@@ -15,7 +15,7 @@ TEMPLATES_DIR = BASE_DIR / "templates"
 load_dotenv(BASE_DIR / ".env")
 
 VALID_RESOURCES: set[str] = {"gold", "stone", "lumber", "food"}
-VALID_TRIBE_MINE_MODES: set[str] = {"off", "hybrid", "only"}
+VALID_TRIBE_MINE_MODES: set[str] = {"hybrid", "off"}
 _DEFAULT_VRLAUNCHER_PATH: str = (
     r"C:\Program Files (x86)\Viking Rise\Launcher\VRLauncher.exe"
 )
@@ -236,8 +236,8 @@ def validate_config() -> None:
     tribe_mode: str | None = None
     if raw_tribe_mode not in VALID_TRIBE_MINE_MODES:
         errors.append(
-            f"[CONFIG ERROR] TRIBE_MINE_MODE={raw_tribe_mode!r} must be one of "
-            f"{sorted(VALID_TRIBE_MINE_MODES)} in .env."
+            f"[CONFIG ERROR] TRIBE_MINE_MODE={raw_tribe_mode!r} is invalid; "
+            "valid values are 'hybrid' or 'off' in .env."
         )
     else:
         tribe_mode = raw_tribe_mode
@@ -436,7 +436,7 @@ TEMPLATE_THRESHOLDS: dict[str, float] = {
     "btn_retry.png": 0.85,
     "btn_gather.png": 0.88,
     "btn_recall.png": 0.82,
-    "btn_dispatch_troops.png": 0.85,
+    "btn_dispatch_troops.png": 0.78,
     "btn_tribe_territory.png": 0.82,
     "tab_tribe_territory_active.png": 0.82,
     "tab_tribe_territory_inactive.png": 0.82,
