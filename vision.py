@@ -6,6 +6,7 @@ import ctypes
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 import cv2
@@ -318,8 +319,18 @@ def _get_spinner_ring_mask(height: int, width: int) -> np.ndarray:
     return mask
 
 
-def is_loading_spinner_visible(frame: np.ndarray | None = None) -> bool:
+SPINNER_MOTION_DELAY = 0.20
+SPINNER_MIN_MOTION_DIFF = 3.0
+
+
+def is_loading_spinner_visible(
+    frame: np.ndarray | None = None,
+    require_motion: bool | None = None,
+) -> bool:
     """Return True if the centered white 12-spoke loading spinner is visible."""
+    if require_motion is None:
+        require_motion = frame is None
+
     left, top, width, height = config.SPINNER_REGION
     if frame is None:
         crop = capture_region(config.SPINNER_REGION)
@@ -340,7 +351,28 @@ def is_loading_spinner_visible(frame: np.ndarray | None = None) -> bool:
     white_mask = (hsv[:, :, 1] <= 30) & (hsv[:, :, 2] >= 225)
     white_pixels_in_ring = int(np.count_nonzero(ring_mask & white_mask))
     white_ratio = white_pixels_in_ring / total_ring_pixels
-    return 0.07 <= white_ratio <= 0.38
+    if not (0.07 <= white_ratio <= 0.38):
+        return False
+
+    if not require_motion:
+        return True
+
+    time.sleep(SPINNER_MOTION_DELAY)
+    crop2 = capture_region(config.SPINNER_REGION)
+    if crop2.size == 0 or crop2.shape != crop.shape:
+        return False
+
+    gray1 = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray2 = cv2.cvtColor(crop2, cv2.COLOR_BGR2GRAY)
+    motion_diff = float(
+        np.mean(
+            np.abs(
+                gray2[ring_mask].astype(np.float32)
+                - gray1[ring_mask].astype(np.float32)
+            )
+        )
+    )
+    return motion_diff >= SPINNER_MIN_MOTION_DIFF
 
 
 def find_blue_coord_link(
