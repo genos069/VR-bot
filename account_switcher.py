@@ -326,6 +326,63 @@ def _ocr_screen() -> tuple[list[tuple[Any, str, float]], np.ndarray]:
     return parsed, frame
 
 
+def _find_login_with_password_button(
+    frame: np.ndarray | None = None,
+) -> tuple[int, int] | None:
+    """Return center ``(cx, cy)`` of 'Login with Password' button via RapidOCR, else ``None``."""
+    target_frame = vision.capture_full_screen() if frame is None else frame
+    ocr_engine = vision._get_ocr_engine()
+    results, _ = ocr_engine(target_frame)
+    if not results:
+        return None
+    for item in results:
+        if len(item) < 2 or not item[0] or not item[1]:
+            continue
+        norm = " ".join(str(item[1]).lower().split())
+        if "login with password" in norm or "log in with password" in norm:
+            box = item[0]
+            cx = int(round(sum(pt[0] for pt in box) / len(box)))
+            cy = int(round(sum(pt[1] for pt in box) / len(box)))
+            return (cx, cy)
+    return None
+
+
+def _ensure_password_login_mode(timeout: float = 5.0) -> bool:
+    """Switch from verification-code login to password login mode if detected."""
+    with _suspend_spinner_guard():
+        actions.check_stop()
+        btn = _find_login_with_password_button()
+        if btn is None:
+            return True
+
+        cx, cy = btn
+        print(
+            f"[SWITCHER] Verification-code login screen detected; clicking 'Login with Password' at ({cx}, {cy})...",
+            flush=True,
+        )
+        actions.human_click(cx, cy, jitter=2, post_delay=0.0)
+        actions.interruptible_sleep(0.6)
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            actions.check_stop()
+            eye_visible = (
+                _find_switcher_template("eye_closed").found
+                or _find_switcher_template("eye_open").found
+            )
+            if eye_visible and _find_login_with_password_button() is None:
+                actions.interruptible_sleep(0.4)
+                return True
+            if time.monotonic() >= deadline:
+                break
+            actions.interruptible_sleep(0.3)
+
+        _save_error_screenshot(
+            f"Failed to transition from verification-code login to password login within {timeout:.1f}s"
+        )
+        return False
+
+
 def _is_captcha_visible(frame: np.ndarray | None = None) -> bool:
     """Return True if RapidOCR detects an hCaptcha challenge on screen.
 
@@ -591,12 +648,33 @@ def _step_wait_login_form(
     """Step B: Wait for IGG webview login form, clicking ``use_another_igg`` if shown."""
     deadline = time.monotonic() + timeout
     saw_use_another = False
+    next_ocr_check = 0.0
     while time.monotonic() < deadline:
         actions.check_stop()
         actions.wait_if_loading_spinner()
 
-        if _find_switcher_template("login").found:
-            if saw_use_another:
+        if (
+            _find_switcher_template("login").found
+            or _find_switcher_template("eye_closed").found
+            or _find_switcher_template("eye_open").found
+        ):
+            if _find_login_with_password_button() is not None:
+                if not _ensure_password_login_mode():
+                    return False
+                if not (
+                    _find_switcher_template("eye_closed").found
+                    or _find_switcher_template("eye_open").found
+                ):
+                    _save_error_screenshot(
+                        "Step B did not find password eye icon after switching to password login"
+                    )
+                    return False
+                print(
+                    f"[SWITCHER] Step B: switched from verification-code screen to password login form "
+                    f"(already_on_switch_screen={already_on_switch_screen}).",
+                    flush=True,
+                )
+            elif saw_use_another:
                 print(
                     f"[SWITCHER] Step B: login form ready after clicking 'Use another IGG Account' "
                     f"(already_on_switch_screen={already_on_switch_screen}).",
@@ -629,6 +707,28 @@ def _step_wait_login_form(
             deadline = max(deadline, time.monotonic() + 12.0)
             continue
 
+        if time.monotonic() >= next_ocr_check:
+            next_ocr_check = time.monotonic() + 0.9
+            if _find_login_with_password_button() is not None:
+                if not _ensure_password_login_mode():
+                    return False
+                if not (
+                    _find_switcher_template("eye_closed").found
+                    or _find_switcher_template("eye_open").found
+                ):
+                    _save_error_screenshot(
+                        "Step B did not find password eye icon after switching to password login"
+                    )
+                    return False
+                print(
+                    f"[SWITCHER] Step B: switched from verification-code screen to password login form "
+                    f"(already_on_switch_screen={already_on_switch_screen}).",
+                    flush=True,
+                )
+                if already_on_switch_screen:
+                    actions.interruptible_sleep(0.6)
+                return True
+
         actions.interruptible_sleep(0.5)
 
     _save_error_screenshot("Step B timed out waiting for IGG login form")
@@ -642,6 +742,9 @@ def _step_submit_credentials(
     on_captcha_detected: Callable[[], int] | None = None,
 ) -> str:
     """Step C: Paste credentials, handle up to 2 attempts per field, return ``'continue'`` or error."""
+    if not _ensure_password_login_mode():
+        return "failed"
+
     coords = _compute_login_field_coords()
     if coords is None:
         _save_error_screenshot("Step C could not locate btn_login.png or btn_eye_*")
@@ -780,9 +883,67 @@ def _step_submit_credentials(
             return "failed"
 
 
+def _wheel_scroll_down(
+    frame_shape: tuple[int, ...],
+    notches: int = 5,
+    click_to_focus: bool = False,
+) -> None:
+    """Scroll the IGG ID webview down via mouse wheel in its empty right margin."""
+    frame_h, frame_w = frame_shape[:2]
+    x = int(frame_w * 0.88)
+    y = int(frame_h * 0.50)
+
+    user32 = ctypes.windll.user32
+    user32.SetCursorPos(x, y)
+
+    if click_to_focus:
+        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+        actions.interruptible_sleep(0.03)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        actions.interruptible_sleep(0.15)
+
+    wheel_delta = ctypes.c_uint32(-120).value
+    for _ in range(max(0, notches)):
+        actions.check_stop()
+        user32.mouse_event(0x0800, 0, 0, wheel_delta, 0)  # MOUSEEVENTF_WHEEL
+        actions.interruptible_sleep(0.04)
+
+
+def _crop_card_viewport_gray(frame: np.ndarray) -> np.ndarray:
+    """Return grayscale crop of the Select IGG ID card viewport."""
+    frame_h, frame_w = frame.shape[:2]
+    crop = frame[
+        int(frame_h * 0.15) : int(frame_h * 0.96),
+        int(frame_w * 0.18) : int(frame_w * 0.82),
+    ]
+    return cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+
+
+def _matches_igg_id(text: str, target_id: str) -> bool:
+    """Return True if OCR line ``text`` matches ``target_id`` cleanly."""
+    lowered = text.lower()
+    if "create" in lowered or "new igg" in lowered:
+        return False
+
+    match = re.search(
+        r"(?:igg\s*)?id\s*[:：]?\s*(\d(?:[\d ]*\d)?)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        id_segment = re.split(r"\s{2,}", match.group(1))[0]
+        return re.sub(r"\D", "", id_segment) == target_id
+
+    cleaned = text.strip().lstrip(":： ")
+    if re.fullmatch(r"\d[\d\s]*", cleaned):
+        return re.sub(r"\D", "", cleaned) == target_id
+
+    return False
+
+
 def _step_select_igg_id(
     target_id: str,
-    max_scrolls: int = 8,
+    max_scrolls: int = 12,
     *,
     on_captcha_detected: Callable[[], int] | None = None,
 ) -> str:
@@ -805,7 +966,7 @@ def _step_select_igg_id(
             continue
         joined = " ".join(text for _, text, _ in ocr_items).lower()
         if "select igg" in joined or any(
-            target_id in _DIGITS_RE.findall(text) for _, text, _ in ocr_items
+            _matches_igg_id(text, target_id) for _, text, _ in ocr_items
         ):
             break
         actions.interruptible_sleep(0.5)
@@ -813,7 +974,7 @@ def _step_select_igg_id(
     # Settle wait after Select IGG ID loads so layout and any delayed captcha render.
     actions.interruptible_sleep(random.uniform(0.6, 0.8))
 
-    for _ in range(max_scrolls):
+    for scroll_idx in range(max_scrolls):
         actions.check_stop()
         actions.wait_if_loading_spinner()
         ocr_items, frame = _ocr_screen()
@@ -828,14 +989,16 @@ def _step_select_igg_id(
                 return outcome
             ocr_items, frame = _ocr_screen()
 
+        frame_h, frame_w = frame.shape[:2]
         matched_pos: tuple[int, int] | None = None
         for box, text, _ in ocr_items:
-            lowered = text.lower()
-            if "create" in lowered or "new igg" in lowered:
+            if not box:
                 continue
-            if target_id in _DIGITS_RE.findall(text):
-                cx = int(round(sum(pt[0] for pt in box) / len(box)))
-                cy = int(round(sum(pt[1] for pt in box) / len(box)))
+            cx = int(round(sum(pt[0] for pt in box) / len(box)))
+            cy = int(round(sum(pt[1] for pt in box) / len(box)))
+            if not (0.18 * frame_w <= cx <= 0.82 * frame_w and cy > 0.13 * frame_h):
+                continue
+            if _matches_igg_id(text, target_id):
                 matched_pos = (cx, cy)
                 break
 
@@ -856,21 +1019,36 @@ def _step_select_igg_id(
             actions.human_click(cx, cy, post_delay=(0.8, 1.2))
             return "selected"
 
-        before_hash = hashlib.sha256(
-            "|".join(text.strip() for _, text, _ in ocr_items).encode("utf-8")
-        ).hexdigest()
+        before_gray = _crop_card_viewport_gray(frame)
+        print(
+            f"[SWITCHER] Step D: ID={target_id} not visible; "
+            f"wheel-scrolling down (scroll {scroll_idx + 1}/{max_scrolls})...",
+            flush=True,
+        )
+        _wheel_scroll_down(frame.shape, notches=5)
+        actions.interruptible_sleep(0.65)
 
-        actions.drag_scroll_down(x=960, y_start=640, y_end=400, duration=0.40)
+        after_frame = vision.capture_full_screen()
+        after_gray = _crop_card_viewport_gray(after_frame)
+        diff = float(np.mean(cv2.absdiff(before_gray, after_gray)))
 
-        after_items, _ = _ocr_screen()
-        after_hash = hashlib.sha256(
-            "|".join(text.strip() for _, text, _ in after_items).encode("utf-8")
-        ).hexdigest()
-        if after_hash == before_hash:
-            break
+        if diff < 1.0:
+            _wheel_scroll_down(frame.shape, notches=5, click_to_focus=True)
+            actions.interruptible_sleep(0.65)
+            retry_frame = vision.capture_full_screen()
+            retry_gray = _crop_card_viewport_gray(retry_frame)
+            retry_diff = float(np.mean(cv2.absdiff(before_gray, retry_gray)))
+            if retry_diff < 1.0:
+                _save_error_screenshot(
+                    f"Step D: reached end of Select IGG ID list; ID={target_id} not found."
+                )
+                _backtrack_to_known_screen()
+                return "id_not_found"
 
-    _save_error_screenshot(f"Step D could not find IGG ID {target_id} in list")
-    _exit_webview_on_error()
+    _save_error_screenshot(
+        f"Step D: reached end of Select IGG ID list; ID={target_id} not found."
+    )
+    _backtrack_to_known_screen()
     return "id_not_found"
 
 
@@ -968,6 +1146,13 @@ def switch_to_account(
                 timeout=20.0,
                 already_on_switch_screen=True,
             ):
+                return "failed"
+        elif _find_login_with_password_button() is not None:
+            print(
+                "[SWITCHER] Auto-detected verification-code login screen; switching to password login and jumping to Step C.",
+                flush=True,
+            )
+            if not _ensure_password_login_mode():
                 return "failed"
         else:
             if not _step_open_igg_webview(already_on_switch_screen=already_on_switch_screen):
