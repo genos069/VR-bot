@@ -6,6 +6,7 @@ import csv
 import ctypes
 from ctypes import wintypes
 import io
+import math
 import os
 from pathlib import Path
 import random
@@ -477,15 +478,18 @@ def is_main_hud_clear() -> bool:
 _network_retry_count: int = 0
 _in_spinner_wait: bool = False
 
+SPINNER_WAIT_SECONDS = 2.0
+SPINNER_MAX_CHECKS = 6
+
 
 def wait_if_loading_spinner(
-    check_interval: float = config.SPINNER_CHECK_INTERVAL,
-    max_wait: float = config.SPINNER_MAX_WAIT,
+    check_interval: float = SPINNER_WAIT_SECONDS,
+    max_wait: float | None = None,
 ) -> bool:
     """Pause while the centered in-game loading spinner is active.
 
-    Returns False immediately if no spinner is detected, or True if the bot
-    waited for the spinner to clear (or handled timeout/network error).
+    Returns False immediately if suppressed or no spinner is detected, or True
+    after waiting/re-checking (never auto-halts or calls ``handle_network_error``).
     """
     global _in_spinner_wait
 
@@ -494,26 +498,32 @@ def wait_if_loading_spinner(
 
     _in_spinner_wait = True
     try:
-        print(
-            f"[NETWORK] In-game loading spinner detected; pausing {check_interval:.1f}s...",
-            flush=True,
+        max_checks = (
+            SPINNER_MAX_CHECKS
+            if max_wait is None
+            else max(1, int(math.ceil(max_wait / max(check_interval, 0.1))))
         )
-        start = time.monotonic()
-        while vision.is_loading_spinner_visible() and not stop_event.is_set():
+        for check_idx in range(1, max_checks + 1):
+            print(
+                f"[NETWORK] In-game loading spinner detected; waiting "
+                f"{check_interval:.1f}s and re-checking ({check_idx}/{max_checks})...",
+                flush=True,
+            )
             interruptible_sleep(check_interval)
-            if (time.monotonic() - start) >= max_wait:
-                handle_network_error(max_retries=3)
-                if vision.is_loading_spinner_visible() and not stop_event.is_set():
-                    print(
-                        f"[CONSOLE ERROR] In-game loading spinner timed out after "
-                        f"{max_wait:.0f}s. Halting bot.",
-                        flush=True,
-                    )
-                    stop_event.set()
+            if stop_event.is_set():
+                return True
+            if not vision.is_loading_spinner_visible():
+                print(
+                    "[NETWORK] Loading spinner cleared; continuing gathering.",
+                    flush=True,
+                )
                 return True
 
-        if not stop_event.is_set():
-            print("[NETWORK] Loading spinner cleared; resuming bot.", flush=True)
+        print(
+            f"[NETWORK] Spinner still detected after {max_checks} x "
+            f"{check_interval:.1f}s checks; continuing gathering without stopping.",
+            flush=True,
+        )
         return True
     finally:
         _in_spinner_wait = False
