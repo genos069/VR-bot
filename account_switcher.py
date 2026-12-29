@@ -91,6 +91,9 @@ PROFILE_AVATAR_POS: tuple[int, int] = (117,84)
 EMAIL_ABOVE_PASS_OFFSET: int = 118
 CAPTCHA_WAIT_SECONDS: float = _load_float_env("CAPTCHA_WAIT_SECONDS", 4.0)
 MAX_CAPTCHA_COUNT: int = _load_int_env("MAX_CAPTCHA_COUNT", 3)
+LOGIN_WAIT_TIMEOUT: float | None = None
+LOGIN_HEARTBEAT_INTERVAL: float = 15.0
+SLOW_LOGIN_SCREENSHOT_AFTER: float = 30.0
 
 _standalone_captcha_count: int = 0
 
@@ -347,7 +350,7 @@ def _find_login_with_password_button(
     return None
 
 
-def _ensure_password_login_mode(timeout: float = 5.0) -> bool:
+def _ensure_password_login_mode(timeout: float | None = 5.0) -> bool:
     """Switch from verification-code login to password login mode if detected."""
     with _suspend_spinner_guard():
         actions.check_stop()
@@ -363,7 +366,9 @@ def _ensure_password_login_mode(timeout: float = 5.0) -> bool:
         actions.human_click(cx, cy, jitter=2, post_delay=0.0)
         actions.interruptible_sleep(0.6)
 
-        deadline = time.monotonic() + max(0.0, timeout)
+        start_wait = time.monotonic()
+        deadline = None if timeout is None else start_wait + max(0.0, timeout)
+        next_heartbeat = start_wait + LOGIN_HEARTBEAT_INTERVAL
         while True:
             actions.check_stop()
             eye_visible = (
@@ -373,8 +378,16 @@ def _ensure_password_login_mode(timeout: float = 5.0) -> bool:
             if eye_visible and _find_login_with_password_button() is None:
                 actions.interruptible_sleep(0.4)
                 return True
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
                 break
+            if now >= next_heartbeat:
+                elapsed = now - start_wait
+                print(
+                    f"[SWITCHER] Still waiting for password login form ({elapsed:.0f}s elapsed). Press F8 to stop.",
+                    flush=True,
+                )
+                next_heartbeat = now + LOGIN_HEARTBEAT_INTERVAL
             actions.interruptible_sleep(0.3)
 
         _save_error_screenshot(
@@ -641,15 +654,21 @@ def _step_open_igg_webview(*, already_on_switch_screen: bool) -> bool:
 
 
 def _step_wait_login_form(
-    timeout: float = 20.0,
+    timeout: float | None = LOGIN_WAIT_TIMEOUT,
     *,
     already_on_switch_screen: bool = False,
 ) -> bool:
     """Step B: Wait for IGG webview login form, clicking ``use_another_igg`` if shown."""
-    deadline = time.monotonic() + timeout
+    start_wait = time.monotonic()
+    deadline = None if timeout is None else start_wait + timeout
+    next_heartbeat = start_wait + LOGIN_HEARTBEAT_INTERVAL
     saw_use_another = False
+    use_another_clicks = 0
+    last_use_another_at = float("-inf")
+    igg_account_clicks = 0
+    last_igg_account_at = float("-inf")
     next_ocr_check = 0.0
-    while time.monotonic() < deadline:
+    while deadline is None or time.monotonic() < deadline:
         actions.check_stop()
         actions.wait_if_loading_spinner()
 
@@ -659,7 +678,7 @@ def _step_wait_login_form(
             or _find_switcher_template("eye_open").found
         ):
             if _find_login_with_password_button() is not None:
-                if not _ensure_password_login_mode():
+                if not _ensure_password_login_mode(timeout=LOGIN_WAIT_TIMEOUT):
                     return False
                 if not (
                     _find_switcher_template("eye_closed").found
@@ -690,27 +709,44 @@ def _step_wait_login_form(
                 actions.interruptible_sleep(0.6)
             return True
 
-        if _click_switcher_template("use_another_igg", timeout=0.0, post_delay=(0.6, 1.0)):
+        now = time.monotonic()
+        if (
+            use_another_clicks < 3
+            and (now - last_use_another_at) >= 5.0
+            and _click_switcher_template("use_another_igg", timeout=0.0, post_delay=(0.6, 1.0))
+        ):
+            use_another_clicks += 1
+            last_use_another_at = time.monotonic()
             saw_use_another = True
             print(
                 "[SWITCHER] Step B: saw and clicked 'Use another IGG Account'; waiting for login form...",
                 flush=True,
             )
-            deadline = max(deadline, time.monotonic() + 12.0)
+            if deadline is not None:
+                deadline = max(deadline, time.monotonic() + 12.0)
             continue
 
-        if _click_switcher_template("igg_account", timeout=0.0, post_delay=(0.6, 1.0)):
+        now = time.monotonic()
+        if (
+            igg_account_clicks < 3
+            and (now - last_igg_account_at) >= 5.0
+            and _click_switcher_template("igg_account", timeout=0.0, post_delay=(0.6, 1.0))
+        ):
+            igg_account_clicks += 1
+            last_igg_account_at = time.monotonic()
             print(
                 "[SWITCHER] Step B: saw and clicked 'IGG Account'; waiting for webview...",
                 flush=True,
             )
-            deadline = max(deadline, time.monotonic() + 12.0)
+            if deadline is not None:
+                deadline = max(deadline, time.monotonic() + 12.0)
             continue
 
-        if time.monotonic() >= next_ocr_check:
-            next_ocr_check = time.monotonic() + 0.9
+        now = time.monotonic()
+        if now >= next_ocr_check:
+            next_ocr_check = now + 0.9
             if _find_login_with_password_button() is not None:
-                if not _ensure_password_login_mode():
+                if not _ensure_password_login_mode(timeout=LOGIN_WAIT_TIMEOUT):
                     return False
                 if not (
                     _find_switcher_template("eye_closed").found
@@ -729,6 +765,15 @@ def _step_wait_login_form(
                     actions.interruptible_sleep(0.6)
                 return True
 
+        now = time.monotonic()
+        if now >= next_heartbeat:
+            elapsed = now - start_wait
+            print(
+                f"[SWITCHER] Step B: still waiting for login form ({elapsed:.0f}s elapsed). Press F8 to stop.",
+                flush=True,
+            )
+            next_heartbeat = now + LOGIN_HEARTBEAT_INTERVAL
+
         actions.interruptible_sleep(0.5)
 
     _save_error_screenshot("Step B timed out waiting for IGG login form")
@@ -742,7 +787,7 @@ def _step_submit_credentials(
     on_captcha_detected: Callable[[], int] | None = None,
 ) -> str:
     """Step C: Paste credentials, handle up to 2 attempts per field, return ``'continue'`` or error."""
-    if not _ensure_password_login_mode():
+    if not _ensure_password_login_mode(timeout=LOGIN_WAIT_TIMEOUT):
         return "failed"
 
     coords = _compute_login_field_coords()
@@ -775,10 +820,17 @@ def _step_submit_credentials(
         if not _click_switcher_template("login", timeout=1.0, post_delay=0.3):
             actions.human_click(login_pos[0], login_pos[1], post_delay=0.3)
 
-        poll_deadline = time.monotonic() + 8.0
+        wait_started = time.monotonic()
+        poll_deadline = (
+            None
+            if LOGIN_WAIT_TIMEOUT is None
+            else wait_started + LOGIN_WAIT_TIMEOUT
+        )
+        next_heartbeat = wait_started + LOGIN_HEARTBEAT_INTERVAL
+        saved_slow_png = False
         retry_cycle = False
 
-        while time.monotonic() < poll_deadline:
+        while poll_deadline is None or time.monotonic() < poll_deadline:
             actions.check_stop()
             actions.wait_if_loading_spinner()
 
@@ -796,7 +848,12 @@ def _step_submit_credentials(
                     on_captcha_detected=on_captcha_detected,
                 )
                 if outcome == "cleared":
-                    return "continue"
+                    wait_started = time.monotonic()
+                    saved_slow_png = False
+                    next_heartbeat = wait_started + LOGIN_HEARTBEAT_INTERVAL
+                    if poll_deadline is not None and LOGIN_WAIT_TIMEOUT is not None:
+                        poll_deadline = wait_started + LOGIN_WAIT_TIMEOUT
+                    continue
                 return outcome
 
             if "select igg id" in combined_text or "create new igg id" in combined_text:
@@ -858,6 +915,35 @@ def _step_submit_credentials(
                     break
                 _backtrack_to_known_screen()
                 return "bad_password"
+
+            if LOGIN_WAIT_TIMEOUT is None:
+                now = time.monotonic()
+                if (
+                    not saved_slow_png
+                    and (now - wait_started) >= SLOW_LOGIN_SCREENSHOT_AFTER
+                ):
+                    try:
+                        os.makedirs("logs", exist_ok=True)
+                        cv2.imwrite("logs/switcher_slow_login.png", frame)
+                        print(
+                            f"[SWITCHER] Step C: slow login response for ID={target.id} "
+                            f"({now - wait_started:.0f}s elapsed); saved logs/switcher_slow_login.png.",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(
+                            f"[SWITCHER] Step C: failed to save logs/switcher_slow_login.png: {exc}",
+                            flush=True,
+                        )
+                    saved_slow_png = True
+                if now >= next_heartbeat:
+                    elapsed = now - wait_started
+                    print(
+                        f"[SWITCHER] Step C: still waiting for login response for ID={target.id} "
+                        f"({elapsed:.0f}s elapsed). Press F8 to stop.",
+                        flush=True,
+                    )
+                    next_heartbeat = now + LOGIN_HEARTBEAT_INTERVAL
 
             actions.interruptible_sleep(0.5)
 
@@ -1055,15 +1141,29 @@ def _step_select_igg_id(
 def _step_confirm_switch(target_id: str) -> str:
     """Step E: Handle final HELP modal ('already logged in' vs 'Play using IGG ID')."""
     with _suspend_spinner_guard():
-        deadline = time.monotonic() + 10.0
+        start_wait = time.monotonic()
+        deadline = (
+            None
+            if LOGIN_WAIT_TIMEOUT is None
+            else start_wait + LOGIN_WAIT_TIMEOUT
+        )
+        next_heartbeat = start_wait + LOGIN_HEARTBEAT_INTERVAL
         confirm_match: vision.MatchResult | None = None
-        while time.monotonic() < deadline:
+        while deadline is None or time.monotonic() < deadline:
             actions.check_stop()
             actions.wait_if_loading_spinner()
             match = _find_switcher_template("confirm_blue")
             if match.found and match.center is not None:
                 confirm_match = match
                 break
+            now = time.monotonic()
+            if now >= next_heartbeat:
+                elapsed = now - start_wait
+                print(
+                    f"[SWITCHER] Step E: still waiting for Confirm button ({elapsed:.0f}s elapsed). Press F8 to stop.",
+                    flush=True,
+                )
+                next_heartbeat = now + LOGIN_HEARTBEAT_INTERVAL
             actions.interruptible_sleep(0.4)
 
         if confirm_match is None or confirm_match.center is None:
@@ -1101,7 +1201,14 @@ def _step_confirm_switch(target_id: str) -> str:
         )
 
     actions.interruptible_sleep(3.0)
-    actions.wait_for_in_game_ui(timeout=110.0, poll_interval=1.5)
+    loaded = actions.wait_for_in_game_ui(
+        timeout=LOGIN_WAIT_TIMEOUT,
+        poll_interval=1.5,
+        esc_fallback_interval=10.0,
+    )
+    actions.check_stop()
+    if not loaded:
+        return "failed"
     actions.focus_game_window()
     actions.dismiss_ads()
     return "switched"
@@ -1132,7 +1239,7 @@ def switch_to_account(
                 flush=True,
             )
             if not _step_wait_login_form(
-                timeout=20.0,
+                timeout=LOGIN_WAIT_TIMEOUT,
                 already_on_switch_screen=True,
             ):
                 return "failed"
@@ -1143,7 +1250,7 @@ def switch_to_account(
             )
             _click_switcher_template("igg_account", timeout=1.5, post_delay=(0.6, 1.0))
             if not _step_wait_login_form(
-                timeout=20.0,
+                timeout=LOGIN_WAIT_TIMEOUT,
                 already_on_switch_screen=True,
             ):
                 return "failed"
@@ -1152,14 +1259,14 @@ def switch_to_account(
                 "[SWITCHER] Auto-detected verification-code login screen; switching to password login and jumping to Step C.",
                 flush=True,
             )
-            if not _ensure_password_login_mode():
+            if not _ensure_password_login_mode(timeout=LOGIN_WAIT_TIMEOUT):
                 return "failed"
         else:
             if not _step_open_igg_webview(already_on_switch_screen=already_on_switch_screen):
                 return "failed"
 
             if not _step_wait_login_form(
-                timeout=20.0,
+                timeout=LOGIN_WAIT_TIMEOUT,
                 already_on_switch_screen=already_on_switch_screen,
             ):
                 return "failed"

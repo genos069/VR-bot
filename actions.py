@@ -606,22 +606,24 @@ def handle_network_error(
 
 
 def wait_for_in_game_ui(
-    timeout: float = config.GAME_LOAD_TIMEOUT,
+    timeout: float | None = config.GAME_LOAD_TIMEOUT,
     poll_interval: float = 1.5,
     esc_fallback_after: float = 50.0,
     esc_fallback_interval: float = 4.0,
 ) -> bool:
     """Poll every ``poll_interval`` seconds until ``world_map`` or ``search_icon`` loads.
 
+    Pass ``timeout=None`` to wait until main HUD appears or ``F8`` stops the bot.
     Checks ``retry_button`` first, then main HUD (``world_map`` / ``search_icon``),
     then ``ok_button`` / ``btn_close_ad*.png`` banners via
     ``dismiss_ads(allow_escape=False)``. Once ``elapsed >= 50.0s`` with no
     network popup or main HUD visible, focuses the game window once, saves a
     one-time debug screenshot if needed, and sends at most one ``Esc`` every
-    ``4.0s`` to clear full-screen post-load promo banners.
+    ``esc_fallback_interval`` seconds to clear full-screen post-load promo banners.
     """
     start = time.monotonic()
-    deadline = start + max(1.0, timeout)
+    deadline = None if timeout is None else start + max(1.0, timeout)
+    next_heartbeat = start + 15.0
     last_esc_at = float("-inf")
     logged_waiting = False
     did_focus_before_esc = False
@@ -644,7 +646,9 @@ def wait_for_in_game_ui(
             return True
 
         now = time.monotonic()
-        if now >= deadline:
+        if stop_event.is_set():
+            return False
+        if deadline is not None and now >= deadline:
             return False
 
         elapsed = now - start
@@ -674,13 +678,24 @@ def wait_for_in_game_ui(
             if is_main_hud_clear():
                 return True
 
+        now = time.monotonic()
+        if now >= next_heartbeat:
+            print(
+                f"[STARTUP] Still waiting for in-game UI to load ({now - start:.0f}s elapsed). Press F8 to stop.",
+                flush=True,
+            )
+            next_heartbeat = now + 15.0
+
         if not logged_waiting:
             print("Waiting for Viking Rise loading screen to finish...", flush=True)
             logged_waiting = True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        interruptible_sleep(min(poll_interval, remaining))
+        if deadline is None:
+            interruptible_sleep(poll_interval)
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            interruptible_sleep(min(poll_interval, remaining))
 
 
 def ensure_game_running(
